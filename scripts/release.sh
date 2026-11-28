@@ -1,0 +1,77 @@
+#!/system/bin/sh
+# 打包并发布到 GitHub Release
+# 用法：
+#   GH_TOKEN=ghp_xxx sh scripts/release.sh         # 打包 + 提交 + 打 tag + 推送 + 发 Release
+#   sh scripts/release.sh --dry                    # 只打包，不碰网络
+
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+
+REPO="${AXN_REPO:-LNP100623/Axn}"
+DRY=0
+[ "${1:-}" = "--dry" ] && DRY=1
+
+say() { echo "[release] $*"; }
+die() { echo "[release][错误] $*" >&2; exit 1; }
+
+# ---------- 1. 打包 ----------
+OUT=$(sh scripts/build.sh 2>&1 | tail -1)
+[ -f "$OUT" ] || die "打包失败：$OUT"
+NAME=$(basename "$OUT")
+VER=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -1)
+TAG="v$VER"
+say "产物 $NAME   版本 $TAG"
+
+# ---------- 2. 校验 zip ----------
+python3 scripts/checkzip.py "$OUT" >/dev/null || die "zip 权限位检查未通过，拒绝发布"
+say "权限位检查通过"
+
+if [ "$DRY" = "1" ]; then
+    say "--dry 模式结束，产物：$OUT"
+    exit 0
+fi
+
+# ---------- 3. 凭据 ----------
+[ -n "${GH_TOKEN:-}" ] || die "缺少 GH_TOKEN（GitHub 令牌，需 repo 权限）"
+
+# ---------- 4. git 提交 ----------
+if [ ! -d .git ]; then
+    say "初始化仓库"
+    git init -q
+    git remote add origin "https://github.com/$REPO.git"
+fi
+
+git add -A
+if git diff --cached --quiet; then
+    say "无变更，跳过 commit"
+else
+    git -c user.name="${GIT_NAME:-Axn Bot}" \
+        -c user.email="${GIT_EMAIL:-bot@axn.local}" \
+        commit -q -m "release: $TAG" || die "commit 失败"
+    say "已提交"
+fi
+
+# ---------- 5. tag ----------
+if git rev-parse "$TAG" >/dev/null 2>&1; then
+    say "tag $TAG 已存在"
+else
+    git tag -a "$TAG" -m "Axn $TAG" || die "打 tag 失败"
+    say "已创建 tag $TAG"
+fi
+
+# ---------- 6. push ----------
+REMOTE="https://x-access-token:$GH_TOKEN@github.com/$REPO.git"
+BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo main)
+git push -q "$REMOTE" "$BRANCH" || die "推送分支失败"
+say "已推送 $BRANCH"
+git push -q "$REMOTE" "$TAG" || die "推送 tag 失败"
+say "已推送 $TAG"
+
+# ---------- 7. Release ----------
+python3 scripts/note.py "$VER" > /tmp/axn-release-note.md
+python3 scripts/gh_release.py create "$REPO" "$TAG" /tmp/axn-release-note.md
+python3 scripts/gh_release.py upload "$REPO" "$TAG" "$OUT"
+
+say "全部完成"

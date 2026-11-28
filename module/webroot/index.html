@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axn 游戏方向满帧锁定 v1.0.1</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #f2f3f5; color: #1a1a1a;
+    padding: 20px; line-height: 1.6; padding-bottom: 40px;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #101014; color: #e6e6e6; }
+    .card { background: #1c1c22; border-color: #2a2a33; }
+    .btn { background: #2f3542; color: #e6e6e6; }
+    .btn.primary { background: #4a5568; }
+    .hero { background: linear-gradient(135deg,#8B5CF6,#5C6DF6,#22D3EE); }
+  }
+  .hero {
+    background: linear-gradient(135deg,#8B5CF6,#5C6DF6,#22D3EE);
+    border-radius: 18px; padding: 22px; margin-bottom: 14px; color: #fff;
+  }
+  .hero h1 { font-size: 22px; margin-bottom: 4px; }
+  .hero .ver { opacity: .85; font-size: 13px; font-family: monospace; }
+  .card {
+    background: #fff; border: 1px solid #e5e5e5; border-radius: 14px;
+    padding: 18px; margin-bottom: 14px;
+  }
+  h2 { font-size: 15px; margin-bottom: 10px; opacity: .75; font-weight: 600; }
+  .sub { opacity: .65; font-size: 13px; margin-bottom: 10px; }
+  .row { display: flex; justify-content: space-between; padding: 6px 0; font-size: 14px; }
+  .row .k { opacity: .65; }
+  .row .v { font-weight: 600; }
+  .ok { color: #2e9e4f; }
+  ul { list-style: none; }
+  li { font-size: 13.5px; padding: 4px 0 4px 16px; position: relative; opacity: .85; }
+  li::before { content: "・"; position: absolute; left: 2px; color: #5C6DF6; }
+  .btn {
+    display: block; text-align: center; background: #f0f0f2;
+    color: #1a1a1a; border-radius: 12px; padding: 13px; margin-top: 8px;
+    font-size: 15px; font-weight: 600; text-decoration: none;
+    border: none; width: 100%; font-family: inherit; cursor: pointer;
+  }
+  .btn.primary { background: #e3e6ff; color: #3b47b8; }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <h1>Axn · 游戏方向满帧锁定</h1>
+    <div class="ver">v1.0.1 · 方向锁定 + 满帧锁定</div>
+  </div>
+
+  <div class="card">
+    <h2>运行状态</h2>
+    <div class="row"><span class="k">功能状态</span><span class="v ok" id="state">运行中</span></div>
+    <div class="row"><span class="k">引擎</span><span class="v">lockd 守护进程</span></div>
+    <div class="row"><span class="k">锁帧方式</span><span class="v">SurfaceFlinger 硬锁</span></div>
+  </div>
+
+  <div class="card">
+    <h2>模块介绍</h2>
+    <div class="sub">面向手游玩家的方向与刷新率锁定模块。游戏全屏时按配置锁住方向、把刷新率硬锁到目标高刷档位；切回普通应用立刻恢复竖屏。自带管理 App，刷入时自动安装。</div>
+    <ul>
+      <li>游戏方向锁定：全屏游戏成为主任务时按配置锁定，退出零延迟回正</li>
+      <li>满帧锁定：支持 120 / 144 / 165 / 185 档，超出机型能力自动回退</li>
+      <li>小窗不挟持主屏：小窗、分屏、悬浮窗游戏不会翻转整个屏幕</li>
+      <li>应用分身：支持多用户独立配置，分身配置优先于通配</li>
+      <li>预置 33 款热门游戏，开箱即用</li>
+      <li>不修改 boot 分区，卸载即恢复</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>关于作者</h2>
+    <div class="row"><span class="k">作者</span><span class="v">李桑乂</span></div>
+    <div class="row"><span class="k">模块 ID</span><span class="v">axn_lock</span></div>
+  </div>
+
+  <div class="card">
+    <h2>联系与反馈</h2>
+    <button class="btn primary" type="button" onclick="openUrl('https://qun.qq.com/universal-share/share?ac=1&authKey=vF6XC%2FhElvXDXUKWBo2FQ5%2BwiFfwjiWHzkVJQI6dFjcyFzS8UK%2FDBACkAAT%2Bo6SD&busi_data=eyJncm91cENvZGUiOiIyMzI1NTEyMzEiLCJ0b2tlbiI6Ik9HUTc5bStSVnQvNWpwblVSTDdqZlkrVm5Cb2grUHREZnd1UGZ2WlVYUkNSYUZFdVVySERVT0ZsUnN6VjNBRzMiLCJ1aW4iOiIyMTMzMjI5MTg1In0%3D&data=nHHwQ6sULeQZfR4kDSas6u5Kbns_KOKmNWEcefkLTpwHZEV_IGnAdfxPxomLd38xLy7Fh6VMhqwCJpsz3MP-8w&svctype=4&tempid=h5_group_info')">加入 QQ 群</button>
+    <button class="btn" type="button" onclick="openUrl('https://www.coolapk.com/u/26391189')">访问酷安主页</button>
+    <button class="btn" type="button" onclick="openUrl('https://t.me/+96nTjO8c5zQ4Mzg1')">加入 Telegram 群组</button>
+  </div>
+
+  <button class="btn primary" type="button" onclick="openManagerApp()">打开管理 App</button>
+
+  <script>
+    async function openManagerApp() {
+      if (typeof ksu !== 'undefined' && ksu.exec) {
+        await ksu.exec('am start -n com.axn.lock/com.axn.lock.ui.MainActivity');
+      } else {
+        document.querySelectorAll('.btn').forEach(function (b) {
+          if (b.textContent.indexOf('打开管理 App') >= 0) {
+            b.textContent = '请从 KernelSU WebUI 打开';
+          }
+        });
+      }
+    }
+    async function openUrl(url) {
+      if (typeof ksu !== 'undefined' && ksu.exec) {
+        await ksu.exec("am start -a android.intent.action.VIEW -d '" + url + "'");
+      } else {
+        window.open(url, '_blank');
+      }
+    }
+  </script>
+</body>
+</html>
