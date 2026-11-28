@@ -1,0 +1,14 @@
+# 构建产物
+dist/
+*.zip
+!module/webui/webui.apk
+
+# 临时文件
+*.tmp
+*.bak
+*.log
+
+# 系统与工作区杂项
+.l2s.*
+.DS_Store
+Thumbs.db
