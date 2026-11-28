@@ -31,10 +31,12 @@ su -c "sh /path/to/install.sh /path/to/Axn游戏方向满帧锁定_v1.0.1.zip"
 
 ## 支持的设备与系统
 
+- **系统：仅支持 HyperOS**（小米 / Redmi），其他系统暂未适配
 - 架构：`arm64-v8a`（aarch64）
-- 系统：Android 8.0+（lockd 按 Android 28 / API 28 编译）
 - Root 方案：KernelSU / SukiSU / ReSukiSU / Magisk
 - 已在 Redmi K90（HyperOS，Android 17 / SDK 37）上验证
+
+> 目前只在 HyperOS 上完成适配与验证。MIUI 旧版、原生 Android、其他定制 ROM 暂未适配，刷入后可能不生效或表现异常。
 
 ## 目录结构
 
@@ -109,6 +111,7 @@ GH_TOKEN=xxx sh scripts/release.sh
 
 ## 注意事项
 
+- **仅支持 HyperOS**：其他系统暂未适配，请勿在非 HyperOS 机型上使用
 - 本模块通过 `wm` / `settings` / `service call SurfaceFlinger` 修改系统运行时状态，**不修改 boot 分区**
 - 卸载时会尝试恢复安装前的旋转与刷新率设置
 - 部分 ROM 可能限制 `service call SurfaceFlinger`，此时锁帧功能可能不生效
