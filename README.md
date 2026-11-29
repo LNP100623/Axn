@@ -39,6 +39,8 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 2. 在 KernelSU 或 Magisk 管理器中「从本地安装」选择该 zip
 3. 刷入后重启生效
 
+模块刷入后方向锁定即可工作。**管理 App 需单独下载**：在同一个 Release 页面下载 `HyperAxn_Manager_v*.apk` 安装（与模块版本号各自独立）。
+
 ### 方式二：命令行
 
 ```sh
@@ -85,7 +87,7 @@ scripts/
 | 数据目录 | `/data/adb/rotate_lock_right` |
 | 配置 | `/data/adb/rotate_lock_right/games.conf` |
 | 运行日志 | `/data/adb/rotate_lock_right/rotate.log` |
-| 管理 App 包名 | `com.axn.lock` |
+| 管理 App 包名 | `com.Hyper.Axn` |
 
 ## 配置格式
 

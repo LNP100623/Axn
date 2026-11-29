@@ -84,10 +84,16 @@ elif cmd == 'upload':
     with open(path, 'rb') as f:
         data = f.read()
 
+    # 资产类型按扩展名判定：APK 用 Android 包类型，否则按 zip
+    if name.lower().endswith('.apk'):
+        ctype = 'application/vnd.android.package-archive'
+    else:
+        ctype = 'application/zip'
+
     url = ('https://uploads.github.com/repos/%s/releases/%s/assets?name=%s'
            % (repo, rel_id, urllib.parse.quote(name)))
     h = dict(HDR)
-    h['Content-Type'] = 'application/zip'
+    h['Content-Type'] = ctype
     req = urllib.request.Request(url, data=data, method='POST', headers=h)
     with urllib.request.urlopen(req, timeout=600) as resp:
         d = json.loads(resp.read())

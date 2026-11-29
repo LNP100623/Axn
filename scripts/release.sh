@@ -87,4 +87,17 @@ python3 scripts/note.py "$VER" > /tmp/axn-release-note.md
 python3 scripts/gh_release.py create "$REPO" "$TAG" /tmp/axn-release-note.md
 python3 scripts/gh_release.py upload "$REPO" "$TAG" "$OUT"
 
+# ---------- 8. 管理 App（可选，与模块版本独立）----------
+# 模块文档、WebUI 都指引到 Releases 下载管理 App，漏传就会点进去落空。
+# 传 AXN_APK 指定 APK 路径；不传则跳过并提示。
+if [ -n "${AXN_APK:-}" ]; then
+    [ -f "$AXN_APK" ] || die "AXN_APK 指向的 APK 不存在：$AXN_APK"
+    APKNAME="HyperAxn_Manager_$(basename "$AXN_APK" .apk).apk"
+    cp "$AXN_APK" "/tmp/$APKNAME"
+    python3 scripts/gh_release.py upload "$REPO" "$TAG" "/tmp/$APKNAME"
+    say "已上传管理 App：$APKNAME"
+else
+    say "[警告] 未传 AXN_APK，本次 Release 不含管理 App"
+fi
+
 say "全部完成"
