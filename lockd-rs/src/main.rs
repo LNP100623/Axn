@@ -430,8 +430,19 @@ impl Daemon {
         let top = match parse::top_fullscreen(&tasks) {
             Some(t) => t,
             None => {
-                // 没有全屏任务。可能是转场/系统浮层，也可能真的回到空栈。
-                // 不要直接置 window_hold（那会永久不解锁），交给宽限计数处理。
+                // 没有「可见且被请求可见」的全屏任务。两种可能：
+                // 1) 被系统浮层（状态栏/来电/悬浮通知）临时遮挡 —— 任务仍在栈首，保持锁定；
+                // 2) 真的退到后台/空栈 —— 走宽限计数后释放。
+                if let Some(t) = parse::obscured_fullscreen(&tasks) {
+                    if self.locked {
+                        self.cmd.log.say(&format!(
+                            "obj:{} 被浮层遮挡，保持锁定",
+                            t.pkg
+                        ));
+                    }
+                    self.unknown_rounds = 0;
+                    return;
+                }
                 self.on_unknown("无全屏任务");
                 return;
             }

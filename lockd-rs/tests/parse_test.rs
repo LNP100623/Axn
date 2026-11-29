@@ -91,3 +91,32 @@ Task display areas in top down Z order
     let tasks = parse::parse_tasks(dump);
     assert_eq!(parse::top_fullscreen(&tasks).unwrap().pkg, "com.game");
 }
+
+#[test]
+fn 被浮层遮挡的游戏不算离开() {
+    // 下拉状态栏/来悬浮通知时：游戏 visible=true 但 visibleRequested=false，仍在栈首
+    let dump = "\
+Display #0 (activities from top to bottom):
+  * Task{1 #1 type=standard A=1:com.game U=0 visible=true visibleRequested=false mode=fullscreen translucent=false sz=1}
+  * Task{2 #2 type=home I=com.miui.home/.launcher U=0 visible=false visibleRequested=false mode=fullscreen translucent=true sz=1}
+Task display areas in top down Z order
+";
+    let tasks = parse::parse_tasks(dump);
+    assert!(parse::top_fullscreen(&tasks).is_none(), "不该当作正常前台");
+    let obs = parse::obscured_fullscreen(&tasks);
+    assert!(obs.is_some(), "应识别为被遮挡");
+    assert_eq!(obs.unwrap().pkg, "com.game");
+}
+
+#[test]
+fn 真退后台时不算遮挡() {
+    // 游戏退到后台（visible=false），桌面也不可见 —— 不该被当成遮挡保持锁定
+    let dump = "\
+Display #0 (activities from top to bottom):
+  * Task{1 #1 type=standard A=1:com.game U=0 visible=false visibleRequested=false mode=fullscreen translucent=false sz=1}
+Task display areas in top down Z order
+";
+    let tasks = parse::parse_tasks(dump);
+    assert!(parse::top_fullscreen(&tasks).is_none());
+    assert!(parse::obscured_fullscreen(&tasks).is_none(), "visible=false 不是遮挡");
+}

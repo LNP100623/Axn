@@ -107,6 +107,17 @@ pub fn top_fullscreen(tasks: &[Task]) -> Option<&Task> {
         .find(|t| t.visible && t.visible_req && t.mode_fullscreen)
 }
 
+/// 被系统浮层临时遮挡的全屏任务。
+///
+/// 下拉状态栏、来电、悬浮通知、权限弹窗盖上来时，底层游戏的 visibleRequested 会
+/// 短暂变 false 而 visible 仍为 true、任务仍在栈首。这种情形不该当成「离开游戏」
+/// 去解锁——否则屏幕会在用户拉一下状态栏时来回翻转。
+pub fn obscured_fullscreen(tasks: &[Task]) -> Option<&Task> {
+    tasks
+        .iter()
+        .find(|t| t.visible && !t.visible_req && t.mode_fullscreen)
+}
+
 pub fn is_top_fullscreen(tasks: &[Task], t: &Task) -> bool {
     match top_fullscreen(tasks) {
         Some(top) => top.id == t.id,
