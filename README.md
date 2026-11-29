@@ -27,7 +27,7 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 - **预置游戏**：内置 33 款热门游戏包名，开箱即用
 - **多用户支持**：同一游戏的不同分身（应用分身）可各自独立配置
 - **常驻守护**：由 `lockd` 后台进程实现（Rust 编写、静态编译），不修改 boot 分区
-- **配套 App**：图形化管理界面，刷入模块时自动安装
+- **配套 App**：图形化管理界面，从 Releases 单独下载安装（与模块版本独立）
 - **任务栈判定**：锚定主屏最前台全屏任务，下拉状态栏 / 切小窗不会导致屏幕乱转
 - **退出后锁定开关**（可选）：开启后退出游戏自动打开控制中心「方向锁定」，手机不会随手一晃就转屏
 
@@ -37,7 +37,7 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 
 1. 从 [Releases](https://github.com/LNP100623/Axn/releases) 下载最新的 `HyperAxn_v*.zip`
 2. 在 KernelSU 或 Magisk 管理器中「从本地安装」选择该 zip
-3. 刷入后重启生效；App 会自动安装
+3. 刷入后重启生效
 
 ### 方式二：命令行
 
@@ -65,7 +65,7 @@ module/                  # 模块打包内容（会被整体打成 zip）
 ├── preset_games.conf    # 预置热门游戏列表
 ├── lockd                # 核心守护进程（Rust 编译产物，静态链接 aarch64 ELF）
 ├── webroot/index.html   # 模块 WebUI 介绍页
-└── webui/webui.apk      # 配套管理 App
+└── webroot/index.html   # 模块 WebUI 介绍页（App 需单独下载）
 lockd-rs/                # lockd 的 Rust 源码
 ├── Cargo.toml
 ├── src/main.rs          # 主循环、命令下发、配置加载、状态机

@@ -29,23 +29,14 @@ fi
 # 存在 .keep_orient_lock 即开启：lockd 退出游戏时把 accelerometer_rotation 置 0。
 # 不创建即默认关闭，用户按需在执行目录内 touch 该文件开启。
 
-# ===== App 安装：刷入时直接安装，失败则开机兜底 =====
-WEBUI_FLAG="$DATA_DIR/.webui_install"
-WEBUI_APK="$MODPATH/webui/webui.apk"
-rm -f "$WEBUI_FLAG"
-if [ -f "$WEBUI_APK" ] && [ "$BOOTMODE" = "true" ] && [ -x /system/bin/pm ]; then
-  TMP_APK=/data/local/tmp/rotate_lock_webui.apk
-  cp "$WEBUI_APK" "$TMP_APK" 2>/dev/null && chmod 644 "$TMP_APK" 2>/dev/null
-  if /system/bin/pm install -r "$TMP_APK" >/dev/null 2>&1; then
-    ui_print "  >> 独立 App 已安装（无需重启）"
-  else
-    echo 1 > "$WEBUI_FLAG" 2>/dev/null
-    ui_print "  !! App 安装失败，将在开机后自动重试"
-  fi
-  rm -f "$TMP_APK" 2>/dev/null
-else
-  echo 1 > "$WEBUI_FLAG" 2>/dev/null
-  ui_print "  >> 当前环境无包管理器，App 将在开机后自动安装"
-fi
+# ===== 管理 App 不再随模块打包 =====
+# App 与模块版本号各自独立，从 GitHub Releases 单独下载安装：
+#   https://github.com/LNP100623/Axn/releases
+rminstall_flag() { rm -f "$DATA_DIR/.webui_install" 2>/dev/null; }
+rminstall_flag
+ui_print " "
+ui_print "  管理 App 需单独安装（与本模块版本独立）"
+ui_print "  下载：github.com/LNP100623/Axn/releases"
+ui_print " "
 
 ui_print "  安装完成，重启后生效"

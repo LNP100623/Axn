@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hyper Axn 游戏方向满帧锁定 v1.0.5</title>
+<title>Hyper Axn 游戏方向满帧锁定 v1.1.0</title>
 <style>
   :root { color-scheme: light dark; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -50,7 +50,7 @@
 <body>
   <div class="hero">
     <h1>Hyper Axn · 游戏方向满帧锁定</h1>
-    <div class="ver">v1.0.5 · 方向锁定 + 满帧锁定</div>
+    <div class="ver">v1.1.0 · 方向锁定 + 满帧锁定</div>
   </div>
 
   <div class="card">
@@ -88,19 +88,36 @@
   </div>
 
   <button class="btn primary" type="button" onclick="openManagerApp()">打开管理 App</button>
+  <button class="btn" type="button" onclick="openUrl('https://github.com/LNP100623/Axn/releases')">下载管理 App</button>
+  <p class="sub" style="margin-top:10px;text-align:center">管理 App 与模块分开发布，版本号各自独立</p>
 
   <script>
+    // App 与模块解耦：模块不再内置 APK，未安装时引导到 Releases 下载。
     async function openManagerApp() {
-      if (typeof ksu !== 'undefined' && ksu.exec) {
-        await ksu.exec('am start -n com.axn.lock/com.axn.lock.ui.MainActivity');
-      } else {
-        document.querySelectorAll('.btn').forEach(function (b) {
-          if (b.textContent.indexOf('打开管理 App') >= 0) {
-            b.textContent = '请从 KernelSU WebUI 打开';
-          }
-        });
+      if (typeof ksu === 'undefined' || !ksu.exec) {
+        setManagerBtn('请从 KernelSU WebUI 打开');
+        return;
       }
+      const out = String(await ksu.exec('pm list packages 2>/dev/null | grep -c com.Hyper.Axn') ?? '');
+      const installed = parseInt(out.trim(), 10) > 0;
+      if (!installed) {
+        setManagerBtn('未安装，点击下载');
+        openUrl('https://github.com/LNP100623/Axn/releases');
+        return;
+      }
+      await ksu.exec('am start -n com.Hyper.Axn/com.Hyper.Axn.MainActivity');
     }
+
+    function setManagerBtn(text) {
+      document.querySelectorAll('.btn').forEach(function (b) {
+        if (b.textContent.indexOf('打开管理 App') >= 0
+            || b.textContent.indexOf('未安装') >= 0
+            || b.textContent.indexOf('请从') >= 0) {
+          b.textContent = text;
+        }
+      });
+    }
+
     async function openUrl(url) {
       if (typeof ksu !== 'undefined' && ksu.exec) {
         await ksu.exec("am start -a android.intent.action.VIEW -d '" + url + "'");

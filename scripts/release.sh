@@ -24,6 +24,19 @@ VER=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -1)
 TAG="v$VER"
 say "产物 $NAME   版本 $TAG"
 
+# ---------- 1.5 同步 update.json（KSU/Magisk 管理器靠它检测更新）----------
+# 必须与 module.prop 的 version / versionCode 一致，否则管理器判断不出来
+CODE=$(sed -n 's/^versionCode=//p' module/module.prop | head -1)
+cat > update.json <<JSONEOF
+{
+  "version": "$TAG",
+  "versionCode": $CODE,
+  "zipUrl": "https://github.com/$REPO/releases/download/$TAG/$NAME",
+  "changelog": "https://raw.githubusercontent.com/$REPO/main/CHANGELOG.md"
+}
+JSONEOF
+say "update.json 已同步（$TAG / $CODE）"
+
 # ---------- 2. 校验 zip ----------
 python3 scripts/checkzip.py "$OUT" >/dev/null || die "zip 权限位检查未通过，拒绝发布"
 say "权限位检查通过"
