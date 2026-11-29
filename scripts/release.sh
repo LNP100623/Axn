@@ -47,8 +47,8 @@ git add -A
 if git diff --cached --quiet; then
     say "无变更，跳过 commit"
 else
-    git -c user.name="${GIT_NAME:-Axn Bot}" \
-        -c user.email="${GIT_EMAIL:-bot@axn.local}" \
+    git -c user.name="${GIT_NAME:-Hyper Axn Bot}" \
+        -c user.email="${GIT_EMAIL:-bot@hyperaxn.local}" \
         commit -q -m "release: $TAG" || die "commit 失败"
     say "已提交"
 fi
@@ -57,7 +57,7 @@ fi
 if git rev-parse "$TAG" >/dev/null 2>&1; then
     say "tag $TAG 已存在"
 else
-    git tag -a "$TAG" -m "Axn $TAG" || die "打 tag 失败"
+    git tag -a "$TAG" -m "Hyper Axn $TAG" || die "打 tag 失败"
     say "已创建 tag $TAG"
 fi
 

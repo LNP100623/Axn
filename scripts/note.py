@@ -15,5 +15,5 @@ if os.path.exists('CHANGELOG.md'):
         if m:
             body = m.group(0).strip()
 if not body:
-    body = 'Axn 游戏方向满帧锁定 v' + ver
+    body = 'Hyper Axn 游戏方向满帧锁定 v' + ver
 print(body)

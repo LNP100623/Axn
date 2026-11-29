@@ -1,10 +1,10 @@
 #!/system/bin/sh
-# Axn 游戏方向满帧锁定 安装脚本
+# Hyper Axn 游戏方向满帧锁定 安装脚本
 MODPATH="${MODPATH:-${0%/*}}"
 
 ui_print " "
 ui_print "=============================="
-ui_print "  Axn · 游戏方向满帧锁定"
+ui_print "  Hyper Axn · 游戏方向满帧锁定"
 ui_print "=============================="
 ui_print "  方向锁定 + 满帧锁定"
 ui_print "=============================="

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Axn 游戏方向满帧锁定 开机自启
+# Hyper Axn 游戏方向满帧锁定 开机自启
 MODDIR=${0%/*}
 
 until [ "$(getprop sys.boot_completed)" = "1" ]; do

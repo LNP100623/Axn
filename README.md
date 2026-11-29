@@ -1,4 +1,4 @@
-# Axn · 游戏方向满帧锁定
+# Hyper Axn · 游戏方向满帧锁定
 
 一个 KernelSU / Magisk 模块：**打开游戏自动锁横屏并锁满帧，退出游戏立即回竖屏**。
 
@@ -19,14 +19,14 @@
 
 ### 方式一：KernelSU / Magisk 管理器（推荐）
 
-1. 从 [Releases](https://github.com/LNP100623/Axn/releases) 下载最新的 `Axn游戏方向满帧锁定_v*.zip`
+1. 从 [Releases](https://github.com/LNP100623/Axn/releases) 下载最新的 `HyperAxn游戏方向满帧锁定_v*.zip`
 2. 在 KernelSU 或 Magisk 管理器中「从本地安装」选择该 zip
 3. 刷入后重启生效；App 会自动安装
 
 ### 方式二：命令行
 
 ```sh
-su -c "sh /path/to/install.sh /path/to/Axn游戏方向满帧锁定_v1.0.1.zip"
+su -c "sh /path/to/install.sh /path/to/HyperAxn游戏方向满帧锁定_v1.0.2.zip"
 ```
 
 ## 支持的设备与系统
@@ -97,6 +97,11 @@ GH_TOKEN=xxx sh scripts/release.sh
 `scripts/build.sh` 会校验 `module.prop` 与 `webroot/index.html` 中的版本号是否一致，不一致直接退出。
 
 ## 更新日志
+
+### v1.0.2（2026-11）
+
+- 更名：模块显示名由 Axn 改为 Hyper Axn（模块 ID `axn_lock`、App 包名 `com.axn.lock`、数据目录不变，已安装版本可直接升级）
+- 说明：管理 App 的应用名本次未随改，仍为 Axn（沿用原 APK，功能与签名不变）
 
 ### v1.0.1（2026-11）
 

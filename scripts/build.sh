@@ -1,7 +1,7 @@
 #!/system/bin/sh
-# 打包 Axn 模块成可刷入的 zip
+# 打包 Hyper Axn 模块成可刷入的 zip
 # 用法：sh scripts/build.sh
-# 产物：dist/Axn游戏方向满帧锁定_v<版本>.zip
+# 产物：dist/HyperAxn游戏方向满帧锁定_v<版本>.zip
 
 set -eu
 
@@ -47,7 +47,7 @@ chmod 755 "$MOD/META-INF/com/google/android/update-binary" 2>/dev/null || true
 chmod 755 "$MOD/customize.sh" "$MOD/service.sh" "$MOD/uninstall.sh" 2>/dev/null || true
 
 # ---------- 组装 zip ----------
-NAME="Axn游戏方向满帧锁定_v$VER.zip"
+NAME="HyperAxn游戏方向满帧锁定_v$VER.zip"
 mkdir -p "$DIST"
 OUT="$DIST/$NAME"
 rm -f "$OUT"

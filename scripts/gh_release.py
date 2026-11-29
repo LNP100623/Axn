@@ -53,7 +53,7 @@ if cmd == 'create':
 
     payload = json.dumps({
         'tag_name': tag,
-        'name': 'Axn ' + tag,
+        'name': 'Hyper Axn ' + tag,
         'body': body,
         'draft': False,
         'prerelease': False,
