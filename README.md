@@ -19,14 +19,14 @@
 
 ### 方式一：KernelSU / Magisk 管理器（推荐）
 
-1. 从 [Releases](https://github.com/LNP100623/Axn/releases) 下载最新的 `HyperAxn游戏方向满帧锁定_v*.zip`
+1. 从 [Releases](https://github.com/LNP100623/Axn/releases) 下载最新的 `HyperAxn_v*.zip`
 2. 在 KernelSU 或 Magisk 管理器中「从本地安装」选择该 zip
 3. 刷入后重启生效；App 会自动安装
 
 ### 方式二：命令行
 
 ```sh
-su -c "sh /path/to/install.sh /path/to/HyperAxn游戏方向满帧锁定_v1.0.2.zip"
+su -c "sh /path/to/install.sh /path/to/HyperAxn_v1.0.2.zip"
 ```
 
 ## 支持的设备与系统
