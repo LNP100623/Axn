@@ -4,6 +4,20 @@
 
 方向跟随实际持握方向，不会上下颠倒；支持任意高刷档位，设备不支持时自动回退到本机最高可用档。
 
+> **核心守护进程 `lockd` 使用 Rust 重写**（v1.0.3 起）。静态链接为单个 aarch64 可执行文件，无任何动态库依赖，直接落地 `/data/adb/modules/axn_lock/lockd` 运行。
+
+## 为什么用 Rust 重写
+
+旧版 `lockd` 用 C 编写，在部分机型与系统版本上出现**所有 `wm` / `settings` / `SurfaceFlinger` 命令返回 -1** 的问题：进程能运行、能正确识别游戏，但下发的命令一条都不生效，表现为「锁了没效果、屏幕还是随便旋转」，而同样的命令在 shell 里手动执行却完全正常。排查证明与 SELinux 上下文、mount namespace、capability、环境变量均无关，缺陷位于旧二进制内部。
+
+Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真实生效。同时获得：
+
+- **内存安全**：无缓冲区溢出 / 悬垂指针类隐患，守护进程长时间常驻更稳
+- **零依赖**：静态链接（`static-pie`），不挑 ROM 的 libc 版本
+- **单文件**：约 390 KB，无运行时、无解释器，直接执行
+- **易维护**：逻辑拆成可单测的解析模块，改动不再靠试
+
+
 ## 功能
 
 - **方向锁定**：前台命中已勾选游戏时锁定横屏方向，退出后零延迟恢复竖屏
@@ -12,8 +26,9 @@
 - **高刷自适应**：120 / 144 / 165 / 185 档位可选，超出设备能力自动回退
 - **预置游戏**：内置 33 款热门游戏包名，开箱即用
 - **多用户支持**：同一游戏的不同分身（应用分身）可各自独立配置
-- **常驻守护**：由 `lockd` 后台进程实现，不修改 boot 分区
+- **常驻守护**：由 `lockd` 后台进程实现（Rust 编写、静态编译），不修改 boot 分区
 - **配套 App**：图形化管理界面，刷入模块时自动安装
+- **任务栈判定**：锚定主屏最前台全屏任务，下拉状态栏 / 切小窗不会导致屏幕乱转
 
 ## 安装
 
@@ -26,7 +41,7 @@
 ### 方式二：命令行
 
 ```sh
-su -c "sh /path/to/install.sh /path/to/HyperAxn_v1.0.2.zip"
+su -c "sh /path/to/install.sh /path/to/HyperAxn_v1.0.3.zip"
 ```
 
 ## 支持的设备与系统
@@ -47,11 +62,17 @@ module/                  # 模块打包内容（会被整体打成 zip）
 ├── service.sh           # 开机自启：等 boot_completed，复位旋转，拉起 lockd
 ├── uninstall.sh         # 卸载：停 lockd，恢复系统旋转与刷新率
 ├── preset_games.conf    # 预置热门游戏列表
-├── lockd                # 核心守护进程（aarch64 ELF）
+├── lockd                # 核心守护进程（Rust 编译产物，静态链接 aarch64 ELF）
 ├── webroot/index.html   # 模块 WebUI 介绍页
 └── webui/webui.apk      # 配套管理 App
+lockd-rs/                # lockd 的 Rust 源码
+├── Cargo.toml
+├── src/main.rs          # 主循环、命令下发、配置加载、状态机
+├── src/parse.rs         # 任务栈解析与方向决策（纯逻辑，可单测）
+└── tests/parse_test.rs  # 单元测试（含真实 dumpsys 抓包夹具）
 scripts/
 ├── build.sh             # 打包成可刷入的 zip
+├── build-lockd.sh       # 编译 Rust lockd 并放入 module/
 └── release.sh           # 打 tag 并发布到 GitHub Release
 ```
 
@@ -86,6 +107,25 @@ com.miHoYo.Yuanshen 1 120 -1    # 原神，充电口朝左，锁 120Hz
 
 ## 构建与发布
 
+### 编译 lockd（Rust）
+
+要求 Rust 工具链（已在 aarch64 Linux 上验证）。**必须带静态链接标志**，否则产物会依赖 musl 动态加载器，在 Android 上会报 `No such file or directory`：
+
+```sh
+sh scripts/build-lockd.sh
+# 等价于：
+#   RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
+#   cp lockd-rs/target/release/lockd module/lockd
+```
+
+跑单元测试（含真实 `dumpsys` 抓包的夹具）：
+
+```sh
+cd lockd-rs && RUSTFLAGS="-C target-feature=+crt-static" cargo test --release
+```
+
+### 打包与发布
+
 ```sh
 # 打包（产物在 dist/ 下）
 sh scripts/build.sh
@@ -97,6 +137,14 @@ GH_TOKEN=xxx sh scripts/release.sh
 `scripts/build.sh` 会校验 `module.prop` 与 `webroot/index.html` 中的版本号是否一致，不一致直接退出。
 
 ## 更新日志
+
+### v1.0.3（2026-11）
+
+- **lockd 改用 Rust 重写**：修复旧版所有 `wm` / `settings` 命令返回 -1、方向锁定完全失效的问题
+- 修「还是会自动旋转」：命令真实生效，`accelerometer_rotation` 能正确置 0 并在游戏顶掉时压回
+- 修下拉状态栏 / 收小窗时屏幕乱转：判定锚点由焦点窗口改为主屏最前台全屏任务
+- 修正锁帧：`service call SurfaceFlinger 1035` 传的是 **mode id**，不是刷新率数值
+- 降低响应延迟：轮询间隔 350ms → 120ms（锁定后 80ms）
 
 ### v1.0.2（2026-11）
 
@@ -118,8 +166,9 @@ GH_TOKEN=xxx sh scripts/release.sh
 
 - **仅支持 HyperOS**：其他系统暂未适配，请勿在非 HyperOS 机型上使用
 - 本模块通过 `wm` / `settings` / `service call SurfaceFlinger` 修改系统运行时状态，**不修改 boot 分区**
+- `lockd` 为静态链接的 Rust 二进制，无需任何运行时依赖
 - 卸载时会尝试恢复安装前的旋转与刷新率设置
-- 部分 ROM 可能限制 `service call SurfaceFlinger`，此时锁帧功能可能不生效
+- 锁帧依赖 `service call SurfaceFlinger 1035`（传 display mode id），部分 ROM 可能限制该调用，此时方向锁定不受影响、仅锁帧不生效
 - 请勿与其他方向锁定类模块同时使用，两者会互相抢占
 
 ## 作者
