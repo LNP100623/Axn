@@ -12,3 +12,6 @@ dist/
 .l2s.*
 .DS_Store
 Thumbs.db
+
+# Rust 构建产物
+lockd-rs/target/
