@@ -29,6 +29,7 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 - **常驻守护**：由 `lockd` 后台进程实现（Rust 编写、静态编译），不修改 boot 分区
 - **配套 App**：图形化管理界面，刷入模块时自动安装
 - **任务栈判定**：锚定主屏最前台全屏任务，下拉状态栏 / 切小窗不会导致屏幕乱转
+- **退出后锁定开关**（可选）：开启后退出游戏自动打开控制中心「方向锁定」，手机不会随手一晃就转屏
 
 ## 安装
 
@@ -87,6 +88,21 @@ scripts/
 | 管理 App 包名 | `com.axn.lock` |
 
 ## 配置格式
+
+### 退出游戏后保持方向锁定（可选开关）
+
+默认**关闭**：退出游戏后恢复自动旋转（`accelerometer_rotation=1`）。
+
+开启后在 `/data/adb/rotate_lock_right/` 下新建一个空文件 `.keep_orient_lock`，退出游戏时会把控制中心的自动旋转置为关闭（`accelerometer_rotation=0`），屏幕保持竖屏不跟随重力转动：
+
+```sh
+su -c "touch /data/adb/rotate_lock_right/.keep_orient_lock"    # 开启
+su -c "rm -f /data/adb/rotate_lock_right/.keep_orient_lock"    # 关闭
+```
+
+立即生效，无需重启 lockd。
+
+### games.conf
 
 `games.conf` 每行一条，格式：
 

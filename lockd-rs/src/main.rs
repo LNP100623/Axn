@@ -17,6 +17,9 @@ const LOG: &str = "/data/adb/rotate_lock_right/rotate.log";
 const CONF: &str = "/data/adb/rotate_lock_right/games.conf";
 const DEBUG_FLAG: &str = "/data/adb/rotate_lock_right/debug";
 const LOCK_ENABLED: &str = "/data/adb/rotate_lock_right/.lock_enabled";
+/// 退出游戏后是否自动开启控制中心的「方向锁定」。
+/// 存在该文件即开启（默认关闭，按需由 App 或手动 touch 打开）。
+const KEEP_LOCK_AFTER_EXIT: &str = "/data/adb/rotate_lock_right/.keep_orient_lock";
 
 /// 未锁定时轮询间隔。原 C 版是 350ms，这是「进游戏迟迟不锁」的主因
 const LOOP_MS: u64 = 120;
@@ -199,8 +202,6 @@ struct Daemon {
     /// 小窗保持：游戏变小窗时不释放，只保持
     window_hold: bool,
     unknown_rounds: u32,
-    /// 进入游戏前的自动旋转状态，退出时还原
-    orig_acc: Option<String>,
     /// 已应用的刷新率，避免重复下发
     cur_fps: i32,
 }
@@ -215,7 +216,6 @@ impl Daemon {
             locked_pkg: String::new(),
             window_hold: false,
             unknown_rounds: 0,
-            orig_acc: None,
             cur_fps: 0,
         }
     }
@@ -274,11 +274,6 @@ impl Daemon {
         // 必须在关自动旋转之前读真实持握方向
         let proposed = self.read_proposed_rotation();
 
-        // 记录进入前的自动旋转状态，仅首次
-        if self.orig_acc.is_none() {
-            self.orig_acc = self.cmd.settings_get("accelerometer_rotation");
-        }
-
         let rot = match (dir, proposed) {
             // dir=3（充电口朝右）：按真实持握判断该锁 90 还是 270
             (3, Some(p)) => parse::dir_to_rotation(dir, Some(p)),
@@ -295,13 +290,16 @@ impl Daemon {
     }
 
     fn apply_unlock(&mut self) {
-        let acc = self.orig_acc.clone().unwrap_or_else(|| "0".to_string());
+        // 退出游戏后是否继续保持「方向锁定」（控制中心自动旋转开关 = 关）由开关决定：
+        //   .keep_orient_lock 存在 -> accelerometer_rotation=0，屏幕锁竖屏不乱转
+        //   不存在（默认）        -> accelerometer_rotation=1，恢复正常自动旋转
+        let keep = std::path::Path::new(KEEP_LOCK_AFTER_EXIT).exists();
+        let acc = if keep { "0" } else { "1" };
         self.cmd.run("/system/bin/wm", &["user-rotation", "lock", "0"]);
         self.cmd.run("/system/bin/settings", &["put", "system", "user_rotation", "0"]);
-        self.cmd.run("/system/bin/settings", &["put", "system", "accelerometer_rotation", &acc]);
+        self.cmd.run("/system/bin/settings", &["put", "system", "accelerometer_rotation", acc]);
         self.cmd.run("/system/bin/wm", &["set-ignore-orientation-request", "true"]);
         self.cmd.run("/system/bin/wm", &["fixed-to-user-rotation", "disabled"]);
-        self.orig_acc = None;
         self.cur_fps = 0;
     }
 
@@ -434,13 +432,15 @@ impl Daemon {
                 // 1) 被系统浮层（状态栏/来电/悬浮通知）临时遮挡 —— 任务仍在栈首，保持锁定；
                 // 2) 真的退到后台/空栈 —— 走宽限计数后释放。
                 if let Some(t) = parse::obscured_fullscreen(&tasks) {
-                    if self.locked {
-                        self.cmd.log.say(&format!(
-                            "obj:{} 被浮层遮挡，保持锁定",
-                            t.pkg
-                        ));
-                    }
+                    // 被状态栏/悬浮通知/来电遮挡：把被遮挡的任务当作当前前台继续判断，
+                    // 这样「从状态栏直接进游戏」也能正常锁上，已锁定时则保持不动。
                     self.unknown_rounds = 0;
+                    if self.cmd.log.debug {
+                        self.cmd.log.say(&format!("obj:{} 被浮层遮挡，按该任务处理", t.pkg));
+                    }
+                    let pkg = t.pkg.clone();
+                    let user = t.user;
+                    self.handle_foreground(&pkg, user);
                     return;
                 }
                 self.on_unknown("无全屏任务");
@@ -450,6 +450,12 @@ impl Daemon {
 
         let pkg = top.pkg.clone();
         let user = top.user;
+        self.handle_foreground(&pkg, user);
+    }
+
+    /// 按「当前前台包名」做锁定/释放决策。正常前台与被浮层遮挡两种情况共用。
+    fn handle_foreground(&mut self, pkg: &str, user: i32) {
+        let pkg = pkg.to_string();
 
         // 桌面：快通道立即释放，绕开 MIUI 按 Home 后 visible 仍为 true 的拖沓
         if parse::is_launcher(&pkg) {

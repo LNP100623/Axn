@@ -25,6 +25,10 @@ if [ ! -f "$DATA_DIR/games.conf" ]; then
     cp "$MODPATH/preset_games.conf" "$DATA_DIR/games.conf" 2>/dev/null
 fi
 
+# 退出游戏后是否保持控制中心「方向锁定」（默认关闭）。
+# 存在 .keep_orient_lock 即开启：lockd 退出游戏时把 accelerometer_rotation 置 0。
+# 不创建即默认关闭，用户按需在执行目录内 touch 该文件开启。
+
 # ===== App 安装：刷入时直接安装，失败则开机兜底 =====
 WEBUI_FLAG="$DATA_DIR/.webui_install"
 WEBUI_APK="$MODPATH/webui/webui.apk"
