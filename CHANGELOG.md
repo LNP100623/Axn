@@ -6,6 +6,14 @@
 
 ## v1.1.2（2026-12）
 
+### 管理 App v1.2.2
+
+- **新增应用搜索**：应用列表页筛选条下方加搜索框，同时匹配应用名与包名（不区分大小写）
+  - 已配置与可添加两个列表一起过滤，标题显示「已配置（1 / 2）」这样的筛选比例
+  - 用 Compose `BasicTextField` 自绘，不用 miuix `TextField`：后者会把整套文本输入状态框架带进 dex，实测 +340KB，BasicTextField 版只 +295KB
+- **修侧滑返回直接退到桌面**：原来整个 App 没有返回键处理，在设置页、应用页滑一下就退出了
+  - 加 `BackHandler` 分层：关于页 → 设置页 → 主页，只有在主页才真的退出
+
 - **修卸载后自动旋转没恢复**：`uninstall.sh` 里 `settings put system accelerometer_rotation 1` 后面跟着 `wm user-rotation lock 0`，后者会把 `accelerometer_rotation` 又压回 0（真机实测），结果「模块删了、屏幕还是不转」
   - 现在卸载路径只保留 `wm set-ignore-orientation-request false` + `accelerometer_rotation 1` + `user_rotation 0`
   - `service.sh` 开机复位里的 `wm user-rotation lock 0` 是有意的，保留不动
