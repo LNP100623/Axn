@@ -2,7 +2,15 @@
 # 卸载：停止守护进程并恢复系统旋转与刷新率设置
 MODDIR=${0%/*}
 
-pkill -f "$MODDIR/lockd" 2>/dev/null
+# 停守护进程必须用 pidof + kill -9：
+# 一是 pkill -f 匹配完整命令行，会把执行本脚本的 sh 自己也杀掉；
+# 二是 lockd 被 init 收养后命令行仍含模块路径，-f 匹配到也未必杀得掉。
+for p in $(pidof lockd); do
+    kill -9 "$p" 2>/dev/null
+done
+# 等进程真正退出再改设置，否则 lockd 最后一轮轮询会把方向又压回去
+sleep 0.5
+
 wm set-ignore-orientation-request false
 settings put system accelerometer_rotation 1
 settings put system user_rotation 0

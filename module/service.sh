@@ -10,7 +10,7 @@ DATA_DIR=/data/adb/rotate_lock_right
 mkdir -p "$DATA_DIR"
 chmod 755 "$MODDIR/lockd" 2>/dev/null
 
-pkill -f "$MODDIR/lockd" 2>/dev/null
+pkill -x lockd 2>/dev/null
 
 # 开机复位：上次异常退出可能残留横屏锁定，先把屏幕摆回竖屏再交给 lockd。
 # 顺序是「先压住底层任务的方向请求，再下发竖屏」——反过来无效（实测游戏任务
