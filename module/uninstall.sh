@@ -11,10 +11,11 @@ done
 # 等进程真正退出再改设置，否则 lockd 最后一轮轮询会把方向又压回去
 sleep 0.5
 
+# 恢复自动旋转。注意不能再跟着写 `wm user-rotation lock 0`：
+# 那条会把 accelerometer_rotation 压回 0（实测），等于又把自动旋转关了。
 wm set-ignore-orientation-request false
 settings put system accelerometer_rotation 1
 settings put system user_rotation 0
-wm user-rotation lock 0 2>/dev/null
 rm -f /data/adb/rotate_lock_right/manual_lock 2>/dev/null
 
 # 读守护进程保存的原始刷新率档位（val=<fps>），用 SurfaceFlinger 硬锁切回；读不到则复位默认

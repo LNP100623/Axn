@@ -4,6 +4,19 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.1.2（2026-12）
+
+- **修卸载后自动旋转没恢复**：`uninstall.sh` 里 `settings put system accelerometer_rotation 1` 后面跟着 `wm user-rotation lock 0`，后者会把 `accelerometer_rotation` 又压回 0（真机实测），结果「模块删了、屏幕还是不转」
+  - 现在卸载路径只保留 `wm set-ignore-orientation-request false` + `accelerometer_rotation 1` + `user_rotation 0`
+  - `service.sh` 开机复位里的 `wm user-rotation lock 0` 是有意的，保留不动
+
+### 管理 App v1.2.1
+
+- **卸载确认框改为自绘遮罩**：原来用 miuix `OverlayDialog` / `WindowDialog` 在本 App 的 `layerBackdrop` 录制层里弹不出来（点了没反应），改用 Compose 原生 `Box` + `AnimatedVisibility`
+  - 保留水滴感缩放入场、点遮罩关闭、15 秒自动取消
+  - 包体积反而小了约 32 KB
+- 同步删掉卸载兜底逻辑里冲突的 `wm user-rotation lock 0`
+
 ## v1.1.1（2026-12）
 
 - **修卸载残留**：`uninstall.sh` 原来用 `pkill -f "$MODDIR/lockd"`，匹配的是完整命令行，会把执行它的 sh 自己一起杀掉，且 lockd 被 init 收养后也匹配不到，表现为「模块删了还在锁屏」
