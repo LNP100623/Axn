@@ -17,6 +17,12 @@ const LOG: &str = "/data/adb/rotate_lock_right/rotate.log";
 const CONF: &str = "/data/adb/rotate_lock_right/games.conf";
 const DEBUG_FLAG: &str = "/data/adb/rotate_lock_right/debug";
 const LOCK_ENABLED: &str = "/data/adb/rotate_lock_right/.lock_enabled";
+/// 全局强锁帧率档位（60/90/120/144/165/185），0 或文件不存在 = 关闭。
+/// 与方向锁定互相独立：开着就一直压，不看前台是不是游戏。
+const FORCE_FPS: &str = "/data/adb/rotate_lock_right/force_fps";
+/// 强锁模式：内容为 `diehot` 时是「烫死机主不掉帧」——无条件反复下发；
+/// 其他值（或文件不存在）为正常模式——核对当前档位，被改掉才压回去。
+const FPS_MODE: &str = "/data/adb/rotate_lock_right/fps_mode";
 /// 退出游戏后是否自动开启控制中心的「方向锁定」。
 /// 存在该文件即开启（默认关闭，按需由 App 或手动 touch 打开）。
 const KEEP_LOCK_AFTER_EXIT: &str = "/data/adb/rotate_lock_right/.keep_orient_lock";
@@ -190,6 +196,21 @@ fn find_game<'a>(
     games.get(pkg)
 }
 
+/// 从设备支持的档位里挑一个：优先精确匹配，否则取不高于目标的最高档，
+/// 目标比所有档都低时取最低档。`supported` 为降序。
+fn pick_mode(supported: &[(i32, u32)], want: i32) -> Option<(i32, u32)> {
+    if supported.is_empty() {
+        return None;
+    }
+    if let Some(&(r, m)) = supported.iter().find(|(r, _)| *r == want) {
+        return Some((r, m));
+    }
+    if let Some(&(r, m)) = supported.iter().find(|(r, _)| *r < want) {
+        return Some((r, m));
+    }
+    supported.last().copied()
+}
+
 // ============================ 状态机 ============================
 
 struct Daemon {
@@ -204,6 +225,19 @@ struct Daemon {
     unknown_rounds: u32,
     /// 已应用的刷新率，避免重复下发
     cur_fps: i32,
+    /// 本轮期望的帧率（来自当前游戏配置，0 = 不锁）
+    desired_fps: i32,
+    /// 全局强锁档位（0 = 关），来自 FORCE_FPS
+    force_fps: i32,
+    /// 强锁模式，`diehot` = 无条件反复压住
+    force_mode: String,
+    force_mtime: Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)>,
+    /// 设备支持的 (帧率, mode id)，降序缓存
+    supported: Vec<(i32, u32)>,
+    /// 当前已强锁到的档位（0 = 没在强锁）
+    force_applied: i32,
+    /// 上次无条件下发时刻（diehot 限速）
+    last_force: Option<Instant>,
 }
 
 impl Daemon {
@@ -217,6 +251,46 @@ impl Daemon {
             window_hold: false,
             unknown_rounds: 0,
             cur_fps: 0,
+            desired_fps: 0,
+            force_fps: 0,
+            force_mode: String::new(),
+            force_mtime: None,
+            supported: Vec::new(),
+            force_applied: 0,
+            last_force: None,
+        }
+    }
+
+    /// 读全局强锁配置。两个文件都按 mtime 缓存，没变就不重读。
+    fn reload_force_if_changed(&mut self) {
+        let m1 = fs::metadata(FORCE_FPS).and_then(|m| m.modified()).ok();
+        let m2 = fs::metadata(FPS_MODE).and_then(|m| m.modified()).ok();
+        let key = (m1, m2);
+        if self.force_mtime == Some(key) {
+            return;
+        }
+        self.force_mtime = Some(key);
+
+        let fps = fs::read_to_string(FORCE_FPS)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        let mode = fs::read_to_string(FPS_MODE)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        if fps != self.force_fps || mode != self.force_mode {
+            self.force_fps = fps;
+            self.force_mode = mode;
+            self.supported.clear();
+            self.force_applied = 0;
+            self.last_force = None;
+            self.cmd.log.info(&format!(
+                "强锁帧率 {} (mode={})",
+                if fps > 0 { format!("{}Hz", fps) } else { "关闭".into() },
+                if self.force_mode.is_empty() { "normal" } else { &self.force_mode }
+            ));
         }
     }
 
@@ -347,55 +421,143 @@ impl Daemon {
         None
     }
 
-    /// 目标档位超出设备能力时回退到本机最高可用档
+    /// 游戏内锁帧：与全局强锁同一套压制逻辑（normal 模式）。
+    /// 不再是「设一次就撒手」，每轮都会核对一次，被游戏自己改回去就压回来。
     fn apply_fps(&mut self, fps: i32) {
-        if fps <= 0 || fps == self.cur_fps {
+        if fps <= 0 {
             return;
         }
-        let mut target = fps;
-        let mut id = self.find_mode_id(target);
-        if id.is_none() {
-            // 回退：挑本机最高的 vsyncRate
-            let dump = match self.cmd.capture("/system/bin/dumpsys", &["SurfaceFlinger"]) {
-                Some(d) => d,
-                None => return,
-            };
-            let mut best_fps = 0i32;
-            let mut best_id: Option<u32> = None;
-            for line in dump.lines() {
-                if !line.contains("vsyncRate=") || !line.contains("id=") {
-                    continue;
-                }
-                let rate = line
-                    .split("vsyncRate=")
-                    .nth(1)
-                    .and_then(|r| r.split(|c: char| c == '.' || c == ' ').next())
-                    .and_then(|v| v.parse::<i32>().ok());
-                let mid = line.split("id=").nth(1).and_then(|r| {
-                    r.trim_start()
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect::<String>()
-                        .parse::<u32>()
-                        .ok()
-                });
-                if let (Some(r), Some(m)) = (rate, mid) {
-                    if r > best_fps {
-                        best_fps = r;
-                        best_id = Some(m);
-                    }
-                }
+        self.enforce_fps_to(fps, false);
+    }
+
+    /// 把目标帧率写进 SurfaceFlinger，返回实际生效的档位。
+    /// 设备不支持该档时回退到不高于目标的最高档，都没有则取最高。
+    fn write_mode(&mut self, fps: i32) -> Option<i32> {
+        self.ensure_supported();
+        let pick = pick_mode(&self.supported, fps)?;
+        let ms = pick.1.to_string();
+        self.cmd.run("/system/bin/service", &["call", "SurfaceFlinger", "1035", "i32", &ms]);
+        if pick.0 != fps {
+            self.cmd
+                .log
+                .info(&format!("fps {} 不支持，用 {}Hz (mode {})", fps, pick.0, pick.1));
+        }
+        Some(pick.0)
+    }
+
+    /// 读一次设备支持的 (帧率, mode id) 列表，降序。设备不变就不重读。
+    fn ensure_supported(&mut self) {
+        if !self.supported.is_empty() {
+            return;
+        }
+        let dump = match self.cmd.capture("/system/bin/dumpsys", &["SurfaceFlinger"]) {
+            Some(d) => d,
+            None => return,
+        };
+        let mut list: Vec<(i32, u32)> = Vec::new();
+        for line in dump.lines() {
+            if !line.contains("vsyncRate=") || !line.contains("id=") {
+                continue;
             }
-            if let Some(m) = best_id {
-                target = best_fps;
-                id = Some(m);
-                self.cmd.log.info(&format!("fps {} 不支持，回退到 {}Hz (mode {})", fps, best_fps, m));
+            let rate = line
+                .split("vsyncRate=")
+                .nth(1)
+                .and_then(|r| r.split(|c: char| c == '.' || c == ' ').next())
+                .and_then(|v| v.parse::<i32>().ok());
+            let mid = line.split("id=").nth(1).and_then(|r| {
+                r.trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u32>()
+                    .ok()
+            });
+            if let (Some(r), Some(m)) = (rate, mid) {
+                if !list.iter().any(|(x, _)| *x == r) {
+                    list.push((r, m));
+                }
             }
         }
-        if let Some(m) = id {
-            let ms = m.to_string();
-            self.cmd.run("/system/bin/service", &["call", "SurfaceFlinger", "1035", "i32", &ms]);
-            self.cur_fps = target;
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        self.supported = list;
+    }
+
+    /// 读当前实际生效的 mode id。
+    ///
+    /// 必须用 SurfaceFlinger 的 activeMode：`cmd display get-active-mode` 返回的是
+    /// DisplayManager 那套 Mode ID（60Hz=3、90Hz=2、120Hz=1），与 SurfaceFlinger 1035
+    /// 要求的 id（60Hz=2、90Hz=1、120Hz=0）不是一套，拿来比会每轮都误判成「没锁上」。
+    fn current_mode_id(&mut self) -> Option<u32> {
+        let out = self.cmd.capture("/system/bin/dumpsys", &["SurfaceFlinger"])?;
+        for line in out.lines() {
+            if let Some(pos) = line.find("activeMode={id=") {
+                let rest = &line[pos + "activeMode={id=".len()..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u32>() {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
+    /// 全局强锁：只看 FORCE_FPS，不看当前前台是什么。
+    ///
+    /// normal：核对当前 mode，被系统/游戏改掉才重新下发。
+    /// diehot：不看当前状态，按固定间隔无条件重发（压住温控/自适应刷新）。
+    fn enforce_force_fps(&mut self) {
+        if self.force_fps <= 0 {
+            if self.force_applied != 0 {
+                self.force_applied = 0;
+                self.cmd.log.info("强锁帧率 已关闭");
+            }
+            return;
+        }
+        let want = self.force_fps;
+        let diehot = self.force_mode == "diehot";
+        self.enforce_fps_to(want, diehot);
+    }
+
+    /// 把帧率压到 want（不支持则回退）。diehot = 无条件重发。
+    /// 节流：normal 1s 核对一次，diehot 1.5s 压一次，避免 80ms 一轮狂刷命令。
+    fn enforce_fps_to(&mut self, want: i32, diehot: bool) {
+        if want <= 0 {
+            return;
+        }
+        let gap = if diehot { 1500 } else { 1000 };
+        let due = self
+            .last_force
+            .map(|t| t.elapsed() >= Duration::from_millis(gap))
+            .unwrap_or(true);
+        // 先看节流再看当前档位：current_mode_id 要跑一次 dumpsys，
+        // 不拦在节流后面就是每 80ms 拉一遍，白白耗电。
+        if !due {
+            return;
+        }
+        self.ensure_supported();
+        let pick = match pick_mode(&self.supported, want) {
+            Some(p) => p,
+            None => return,
+        };
+
+        if !diehot && self.current_mode_id() == Some(pick.1) {
+            if self.force_applied != pick.0 {
+                self.force_applied = pick.0;
+                self.cmd
+                    .log
+                    .info(&format!("强锁帧率 {}Hz (mode {})", pick.0, pick.1));
+            }
+            return;
+        }
+        self.last_force = Some(Instant::now());
+        let ms = pick.1.to_string();
+        self.cmd.run("/system/bin/service", &["call", "SurfaceFlinger", "1035", "i32", &ms]);
+        if self.force_applied != pick.0 {
+            self.force_applied = pick.0;
+            let tag = if diehot { "烫死模式" } else { "已压回" };
+            self.cmd
+                .log
+                .info(&format!("强锁帧率 {}Hz (mode {}) {}", pick.0, pick.1, tag));
         }
     }
 
@@ -404,6 +566,11 @@ impl Daemon {
     fn tick(&mut self) {
         self.cmd.log.refresh();
         self.reload_config_if_changed();
+        self.reload_force_if_changed();
+
+        // 全局强锁帧率：独立开关，不看总开关也不看前台是哪个应用。
+        // 放在所有 return 之前，保证每轮都会核对一次。
+        self.enforce_force_fps();
 
         // 总开关：没有 .lock_enabled 就只待机
         if !std::path::Path::new(LOCK_ENABLED).exists() {
@@ -484,10 +651,10 @@ impl Daemon {
                     self.locked_pkg = pkg.clone();
                     self.cmd.log.say(&format!("locked:{} rotation={}", pkg, parse::dir_to_rotation(dir, None)));
                 }
-                self.apply_fps(fps);
-                // 部分游戏（实测 COD）启动后会自己把自动旋转改回 1。
-                // 自动旋转开启时 wm user-rotation lock 不生效，屏幕就会跟着重力乱转，
-                // 表现为「锁了但没效果」。锁定期间每轮核查一遍，被顶掉就压回。
+                // 全局强锁优先：开了就不按游戏配置另外锁（tick 开头已压住全局档位）
+                if self.force_fps <= 0 {
+                    self.apply_fps(fps);
+                }
                 self.enforce_acc_off();
                 self.debug_line(&pkg, parse::dir_to_rotation(dir, None), true, fps);
             }
