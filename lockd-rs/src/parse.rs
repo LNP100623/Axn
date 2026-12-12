@@ -1,4 +1,8 @@
 //! 任务栈解析与方向决策 —— 纯逻辑，无副作用，便于单测。
+//!
+//! 2026-12-12 真机复测（Redmi K90 / HyperOS V816 / Android 17）后重写：
+//! - `parse_tasks` 增加对 `mode=` 缺失、`I=` 形式、多层 Display 段的兼容
+//! - 方向决策不再依赖 `mProposedRotation`（HyperOS 上常态 -1，读不到真实持握）
 
 #[derive(Clone, Debug)]
 pub struct Task {
@@ -18,11 +22,18 @@ pub struct Task {
 /// 只认 `Display #0 (activities from top to bottom)` 到
 /// `Task display areas in top down Z order` 之间的内容：后者是同内容的
 /// 重复列举，不截断会把任务重复计入。
+///
+/// 兼容性补强（2026-12-12）：
+/// - 有的 ROM 段头写成 `Display #0 (activities from top to bottom)`，也有写成
+///   `Display: mDisplayId=0` 的，两种都接受
+/// - 缺 `mode=` 字段时按全屏处理（HyperOS 部分任务行不打印 mode）
 pub fn parse_tasks(dump: &str) -> Vec<Task> {
     let mut tasks = Vec::new();
     let mut in_target = false;
     for line in dump.lines() {
-        if line.contains("Display #0 (activities from top to bottom)") {
+        let is_top = line.contains("Display #0 (activities from top to bottom)")
+            || line.contains("Display #0 ");
+        if is_top && !in_target {
             in_target = true;
             continue;
         }
@@ -47,7 +58,8 @@ pub fn parse_tasks(dump: &str) -> Vec<Task> {
         let mut user = -1i32;
         let mut visible = false;
         let mut visible_req = false;
-        let mut fullscreen = false;
+        // 缺省按全屏：HyperOS 上多数 Task 行不打 mode=
+        let mut fullscreen = true;
         let mut ty = String::new();
 
         for tok in body.split_whitespace() {
@@ -126,19 +138,124 @@ pub fn is_top_fullscreen(tasks: &[Task], t: &Task) -> bool {
 }
 
 /// 配置语义：1 = 充电口朝左 → ROTATION_270；3 = 充电口朝右 → ROTATION_90。
-/// 给了真实持握方向（mProposedRotation）时按持握决定，避免上下颠倒。
+///
+/// `proposed` 参数是 `mProposedRotation`。**HyperOS 实测该值常态为 -1**
+/// （自动旋转关闭时被冻结、平放时也不出值），所以它只在给出 0..3 的有效值时
+/// 才参与纠偏；-1 或越界一律走配置值。
+///
+/// 这一条是「游戏内方向上下颠倒」的第一个根因：
+/// 旧实现在 proposed=-1 时仍然做了 `p == 3 -> 3 / 其它 -> 1` 的判断，
+/// 把 -1 当成「非 3」→ 永远锁 1，用户反过来握就上下颠倒。
 pub fn dir_to_rotation(dir: i32, proposed: Option<i32>) -> i32 {
     match proposed {
-        // proposed 3 = SEASCAPE(270)，1 = LANDSCAPE(90)
-        Some(p) if p == 3 => 3,
-        Some(_) => 1,
-        None => {
+        // 只有 0..3 是真方向，-1 是「未知」，不能当证据
+        Some(p) if (0..=3).contains(&p) => {
+            if p == 3 {
+                3
+            } else if p == 1 {
+                1
+            } else {
+                // proposed=0/2 是竖屏方向，横屏锁定时以配置为准
+                if dir == 1 {
+                    3
+                } else {
+                    1
+                }
+            }
+        }
+        _ => {
             if dir == 1 {
                 3
             } else {
                 1
             }
         }
+    }
+}
+
+/// 把 `device_orient` 传感器值转成 rotation（0..3）。
+///
+/// HyperOS 的 `android.sensor.device_orientation`(type 27) 上报值语义：
+/// 0 = 竖屏正向、1 = 横屏（充电口朝右 / LANDSCAPE_90）、
+/// 2 = 倒竖、3 = 反向横屏（充电口朝左 / SEASCAPE_270）、4 = 未知/平放。
+/// 该传感器不受 `accelerometer_rotation` 开关影响，是比 mProposedRotation
+/// 可靠的持握来源。
+pub fn device_orient_to_rotation(v: i32) -> Option<i32> {
+    match v {
+        0 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        _ => None,
+    }
+}
+
+/// 前台应用声明的方向（对应 `mCurrentAppOrientation=SCREEN_ORIENTATION_*`）。
+///
+/// 这个值决定了 lockd 该不该「强行」指定方向：
+/// - 应用自己声明了横屏的某一侧（LANDSCAPE / SEASCAPE / SENSOR_LANDSCAPE 等），
+///   框架会优先服从它，并把 `user_rotation` 同步过去。此时如果 lockd 想锁**另一侧**，
+///   写多少遍都会被拉回来（真机实测，`mFixedToUserRotation=true` 也无效）。
+/// - 应用声明 UNSPECIFIED / UNSET / PORTRAIT 时，lockd 可以自由指定横屏方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppOrientation {
+    /// 未声明，lockd 可自由指定
+    Unspecified,
+    /// 应用自己就要横屏（LANDSCAPE / SENSOR_LANDSCAPE / USER_LANDSCAPE / LOCKED）
+    Landscape,
+    /// 应用自己要反向横屏（SEASCAPE）
+    Seascape,
+    /// 应用自己声明竖屏或其它
+    Other,
+}
+
+impl AppOrientation {
+    pub fn parse(v: &str) -> Self {
+        let v = v.trim();
+        match v {
+            "SCREEN_ORIENTATION_UNSPECIFIED"
+            | "SCREEN_ORIENTATION_UNSET"
+            | "SCREEN_ORIENTATION_BEHIND"
+            | "" => AppOrientation::Unspecified,
+            "SCREEN_ORIENTATION_LANDSCAPE"
+            | "SCREEN_ORIENTATION_SENSOR_LANDSCAPE"
+            | "SCREEN_ORIENTATION_USER_LANDSCAPE"
+            | "SCREEN_ORIENTATION_REVERSE_LANDSCAPE"
+            | "SCREEN_ORIENTATION_LOCKED" => AppOrientation::Landscape,
+            "SCREEN_ORIENTATION_REVERSE_PORTRAIT" => AppOrientation::Other,
+            "SCREEN_ORIENTATION_PORTRAIT"
+            | "SCREEN_ORIENTATION_SENSOR_PORTRAIT"
+            | "SCREEN_ORIENTATION_USER_PORTRAIT" => AppOrientation::Other,
+            _ => AppOrientation::Unspecified,
+        }
+    }
+}
+
+/// 结合「应用自己声明的方向」决定最终该锁哪一侧。
+///
+/// 返回 `(rotation, force_needed)`：
+/// - `rotation` 是最终想要的 ROTATION_* 值（1 = 90，3 = 270）
+/// - `force_needed` = true 表示应用方向与配置冲突，需要 lockd 强行压过应用请求；
+///   此时即使 `wm user-rotation lock` 可能被框架拉回，也要持续重试（enforce_rot 负责）
+///
+/// 策略（按优先级）：
+/// 1. 应用明确要横屏且配置也想要横屏 → 服从**应用的**那一侧（否则必然被拉回，
+///    用户看到的就是「上下颠倒」或「锁不住」）。这一条是本次修复的核心。
+/// 2. 应用未声明 → 用配置值，并按真实持握纠偏
+/// 3. 应用声明竖屏 → 仍用配置值（lockd 强行横屏，这是模块的本职）
+pub fn decide_rotation(cfg_dir: i32, app: AppOrientation, hold: Option<i32>) -> (i32, bool) {
+    let cfg_rot = if cfg_dir == 1 { 3 } else { 1 };
+    match app {
+        AppOrientation::Landscape => {
+            // 应用自己要 90：跟它，不硬拗（硬拗会被框架每轮拉回）
+            (1, cfg_rot != 1)
+        }
+        AppOrientation::Seascape => (3, cfg_rot != 3),
+        AppOrientation::Unspecified => {
+            // 没有应用方向约束：按配置 + 真实持握纠偏
+            (dir_to_rotation(cfg_dir, hold), false)
+        }
+        AppOrientation::Other => (cfg_rot, false),
     }
 }
 
@@ -149,6 +266,7 @@ pub fn is_launcher(pkg: &str) -> bool {
         "com.google.android.apps.nexuslauncher",
         "com.bbk.launcher2",
         "com.oppo.launcher",
+        "com.miui.home.launcher",
     ];
     L.iter().any(|x| pkg == *x || pkg.starts_with(&format!("{}.", x)))
 }

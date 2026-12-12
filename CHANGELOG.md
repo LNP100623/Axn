@@ -4,6 +4,57 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.3.0（2026-12）
+
+> 本版是对方向锁定与锁帧的一次真机重测与重写。测试机：Redmi K90（`annibale`），
+> HyperOS V816 / Android 17 / OS4.0.7.0.XPKCNXM。以下每条结论都有 `dumpsys` /
+> `logcat` 实测依据，不是推测。
+
+### 方向锁定
+
+- **修「锁了不生效」**：`wm set-ignore-orientation-request` 在本机**完全无效**——
+  `true` / `1` / `-d 0` / `reset` / `cmd window` 任何写法之后，
+  `wm get-ignore-orientation-request` 恒为 `false`，`dumpsys` 里是 `mIgnoreOrientationRequest=null`。
+  旧版把它当压住应用方向请求的主力，等于整条锁都没上。
+  现在只用它做「尽力而为」，真正的锁走
+  `fixed-to-user-rotation enabled_if_no_auto_rotation` + `accelerometer_rotation 0`
+  + `wm user-rotation lock N`；该写法失败时自动退回 `enabled`。
+- **修「锁住又自己弹回去」**：HyperOS 的 `RotationButtonController` 会在屏幕转过去后
+  约 0.4~0.6s 把 `user_rotation` 写回 0（`MiuiRotationLockViolationHistory` 里有明确记录）。
+  现在每 300ms 核验一次 `user_rotation` 与 `accelerometer_rotation`，被改回就立刻重写。
+- **修「游戏内方向上下颠倒」**：`mProposedRotation` 在本机**常态为 -1**
+  （关自动旋转后被冻结，平放也不出值）。旧 `dir_to_rotation` 把 -1 当成「非 3」→
+  永远锁 90，用户反过来握就上下颠倒。现在 -1 与越界值一律不采信，
+  并优先读 `device_orient` 传感器（type 27，不受 `accelerometer_rotation` 开关影响）。
+- **修「配置 270 却被固定在 90」**：这其实是应用自己声明了
+  `SCREEN_ORIENTATION_LANDSCAPE`，框架会优先服从应用并同步 `user_rotation`
+  （实测 `mFixedToUserRotation=true` 也无法强行锁另一侧）。
+  现在先读 `mCurrentAppOrientation` 再决定：应用明确要横屏时跟随它要的那一侧，
+  并在日志里说明「应用要求横屏 X，系统拒绝转到 Y；改为跟随应用」，
+  不再无限硬拗刷屏。
+
+### 锁帧
+
+- **修「锁帧不硬」的隐藏 bug**：全局强锁与游戏内锁帧原来共用 `force_applied` 一个状态，
+  两边每轮互相清零，导致日志在「已关闭 / 120Hz」之间反复刷、
+  且节流判断失效（每轮都重新下发 1035）。现在拆成 `force_applied` 与
+  `game_fps_applied` 两份独立状态 + 独立节流时刻。
+- **游戏内锁帧补上节流**：原来每 80ms 无条件 `service call SurfaceFlinger 1035`，
+  实测 30 秒写出 123 行日志。现在 1s 节流，且先核对当前档位再决定是否重发。
+- **日志不再被成功命令刷满**：`cmd[rc=0]` 之类成功输出不再写入
+  （实测 30 秒 123 行里绝大多数是它），只在非 0 或 spawn 失败时记录。
+  同一轮实测日志降到 8 行。
+- **`rotate.log` 自动截断**：超过 512KB 保留最近 400 行，避免长期运行涨到几 MB。
+
+### 其它
+
+- 新增手动锁定（`/data/adb/rotate_lock_right/manual_lock`，内容 `1` 或 `3`），
+  对所有应用恒锁该方向，优先于游戏配置，供管理 App 的「手动锁定」按钮使用。
+- `parse_tasks` 兼容缺 `mode=` 字段的任务行（HyperOS 上部分 Task 不打印 mode，
+  旧版会把它判成非全屏 → 前台上不来）。
+- 新增 12 个单元测试（含真实 `dumpsys activity activities` 抓包夹具），
+  覆盖方向映射、无效持握不采信、`device_orient` 映射、遮挡/小窗/退后台等场景。
+
 ## v1.1.2（2026-12）
 
 ### 管理 App v1.2.3

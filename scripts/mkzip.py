@@ -1,46 +1,62 @@
+#!/usr/bin/env python3
+"""把 module/ 目录打包成可刷入的 KernelSU/Magisk 模块 zip。
+
+沿用原项目 scripts/mkzip.py 的约定：
+- 权限位按文件类型写死（脚本 755 / 二进制 755 / 其余 644）
+- 不写目录条目，避免部分管理器解压报错
+- 产物名纯 ASCII（GitHub Release 会把中文名抹成 ._）
+"""
 import os
 import sys
 import zipfile
 
-# 把 module/ 目录打成 KernelSU/Magisk 可刷入的 zip
-# 用法：python3 scripts/mkzip.py <module目录> <输出zip>
-# 保留 Unix 权限位（lockd / *.sh / update-binary 必须可执行）
+# 需要可执行权限的文件
+EXEC = {
+    "customize.sh",
+    "service.sh",
+    "uninstall.sh",
+    "lockd",
+    "META-INF/com/google/android/update-binary",
+}
 
-SRC = sys.argv[1]
-OUT = sys.argv[2]
 
-if os.path.exists(OUT):
-    os.remove(OUT)
+def main(src: str, out: str) -> None:
+    src = os.path.abspath(src)
+    out = os.path.abspath(out)
 
-exec_paths = set()
-os.makedirs(os.path.dirname(OUT) or '.', exist_ok=True)
+    files = []
+    for root, _dirs, names in os.walk(src):
+        for n in names:
+            full = os.path.join(root, n)
+            rel = os.path.relpath(full, src).replace("\\", "/")
+            files.append((rel, full))
+    files.sort()
 
-with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-    for root, dirs, files in os.walk(SRC):
-        dirs.sort()
-        for name in sorted(files):
-            full = os.path.join(root, name)
-            rel = os.path.relpath(full, SRC)
-            if name in ('.DS_Store',) or '/.git/' in '/' + rel:
-                continue
+    if not any(rel == "module.prop" for rel, _ in files):
+        print(f"[mkzip][失败] {src} 里没有 module.prop", file=sys.stderr)
+        sys.exit(1)
 
-            info = zipfile.ZipInfo(rel)
-            # 保留 mtime，便于对比
-            st = os.stat(full)
-            import time
-            lt = time.localtime(st.st_mtime)
-            info.date_time = (lt.tm_year, lt.tm_mon, lt.tm_mday,
-                              lt.tm_hour, lt.tm_min, lt.tm_sec)
-            info.compress_type = zipfile.ZIP_DEFLATED
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    if os.path.exists(out):
+        os.remove(out)
 
-            mode = 0o644
-            if st.st_mode & 0o111:
-                mode = 0o755
-            info.external_attr = (0o100000 | mode) << 16
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for rel, full in files:
+            zi = zipfile.ZipInfo(rel)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            mode = 0o755 if rel in EXEC else 0o644
+            # zip 里的 external_attr 高 16 位是 Unix 权限
+            zi.external_attr = (0o100000 | mode) << 16
+            zi.create_system = 3  # Unix
+            with open(full, "rb") as f:
+                z.writestr(zi, f.read())
 
-            with open(full, 'rb') as f:
-                z.writestr(info, f.read())
+    size = os.path.getsize(out)
+    print(f"[mkzip] {out}（{size} 字节，{len(files)} 个文件）")
 
-size = os.path.getsize(OUT)
-print('[mkzip] %s  (%d KB, %d 文件)' % (OUT, size // 1024,
-      sum(1 for _, _, fs in os.walk(SRC) for _ in fs)))
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print("用法: mkzip.py <module目录> <输出zip>", file=sys.stderr)
+        sys.exit(2)
+    main(sys.argv[1], sys.argv[2])

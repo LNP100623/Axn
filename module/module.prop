@@ -1,7 +1,7 @@
 id=axn_lock
 name=Hyper Axn
-version=v1.2.0
-versionCode=10200
+version=v1.3.0
+versionCode=10300
 author=李桑乂
-description=游戏方向满帧锁定：打开游戏自动锁横屏并锁满帧，退出游戏立即回竖屏。支持全局强锁帧率（60/90/120/144/165/185，自动按设备支持档位回退）与「烫死机主不掉帧」模式。管理 App 需单独安装。仅支持 HyperOS，其他系统暂未适配。
+description=游戏方向满帧锁定：打开游戏自动锁横屏并锁满帧，退出游戏立刻回竖屏。支持全局强锁帧率（60/90/120/144/165/185，自动按设备支持的档位钳制）与「烫死机主不掉帧」模式。本版修复方向锁定在 HyperOS 上不生效、锁定后被系统顶回、游戏内方向上下颠倒、锁帧反复重发等问题。管理 App 需单独安装。仅支持 HyperOS，其它系统未适配。
 updateJson=https://raw.githubusercontent.com/LNP100623/Axn/main/update.json
