@@ -41,7 +41,8 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 | 现象 | 真因 | 现在的做法 |
 |---|---|---|
 | 锁了完全不生效 | `wm set-ignore-orientation-request` 在 HyperOS 上是空操作，任何写法之后 `get` 恒为 `false` | 只当尽力而为；真正靠 `fixed-to-user-rotation enabled_if_no_auto_rotation` |
-| 锁住 0.5 秒后自己被弹回 | `RotationButtonController#onRotationWatcherChanged` 把 `user_rotation` 写回 0 | 每 300ms 核验并重写 |
+| 打开游戏先跳两下、最后卡竖屏 | **在游戏自己完成首次「竖屏→横屏」转向之前就上锁**，把瞬间的竖屏钉死了。`fixed-to-user-rotation` 的作用就是禁止应用自转，钉错就再也转不回来 | 观察 `mCurrentRotation`，**等它等于目标角度再上锁**（最多等 5 秒）；超时也不锁错角度 |
+| 锁住后来回抖 | 锁定期间反复写 settings / 重发 `wm lock`。方向是 `DisplayRotation`、`SettingsProvider`、`RotationButtonController` 三方持续协商的结果，戳得越勤跳得越欢 | **锁一次就撒手**：每 2 秒只读核验；结构坏了连续 2 次才重建；只是角度偏要连续 10 次才重建 |
 | 游戏内方向上下颠倒 | `mProposedRotation` 常态为 `-1`，旧代码把 -1 当成「非 3」→ 永远锁 90 | -1/越界不采信；改读 `device_orient` 传感器 |
 | 配置 270 却被钉在 90 | 应用声明 `SCREEN_ORIENTATION_LANDSCAPE`，框架优先服从应用 | 先读 `mCurrentAppOrientation`，跟应用走并记日志 |
 | 锁帧日志刷屏、命令狂发 | 全局强锁与游戏内锁帧共用一份状态互相清零 | 拆成两份状态 + 各自节流 |
@@ -130,19 +131,34 @@ su -c "rm -f /data/adb/rotate_lock_right/.keep_orient_lock"    # 关闭
 
 ### 方向
 
-- **方向**：`1` = 充电口朝左（ROTATION_270），`3` = 充电口朝右（ROTATION_90）
+方向值直接沿用 Android `Surface.ROTATION_*` 编号，和 App 里下拉选项一一对应：
+
+| 值 | 方向 | 说明 |
+|---|---|---|
+| `0` | 竖屏 | 充电口朝下 |
+| `1` | 横屏 | 充电口朝右（ROTATION_90） |
+| `2` | 反向竖屏 | 充电口朝上 |
+| `3` | 反向横屏 | 充电口朝左（ROTATION_270） |
+
 - **档位**：`120` / `144` / `165` / `185`，`0` 或留空表示跟随全局默认
 - **用户ID**：缺省 `-1` 表示对所有用户生效
 
-> 注意：如果游戏自己声明了 `SCREEN_ORIENTATION_LANDSCAPE`（多数横屏手游都是），
-> Android 会优先用应用请求的方向，`270` 无法强行生效。此时 lockd 会跟随应用要的
-> 那一侧并在日志里写明，避免出现「已锁定但上下颠倒」。
+> 关于 `2`（反向竖屏）：AOSP 没有提供「按应用强制反向竖屏」的 compat 覆盖，
+> 所以本机会降级按竖屏（`0`）处理，不会假装成功。
+
+> 关于横屏翻转：多数横屏手游自己声明了 `SCREEN_ORIENTATION_LANDSCAPE`，
+> 单靠 `wm user-rotation lock` 拉不到 270。lockd 用系统 compat
+> `OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE` 让系统把该应用的
+> 横屏请求翻 180°，实测能让 COD 稳定停在 `rot=3`。
+> 该 compat **只对未运行的进程生效**，所以 lockd 启动时会预置，
+> 之后进游戏天然就是想要的那一侧。
 
 示例：
 
 ```
-com.tencent.tmgp.sgame 3 0      # 王者荣耀，充电口朝右，全局档位
-com.miHoYo.Yuanshen 1 120 -1    # 原神，充电口朝左，锁 120Hz
+com.tencent.tmgp.sgame 3 0      # 王者荣耀，反向横屏（充电口朝左），全局档位
+com.miHoYo.Yuanshen 1 120 -1    # 原神，横屏，锁 120Hz
+com.tencent.tmgp.cod 0 0        # 使命召唤，强制竖屏
 ```
 
 ## 构建与发布
@@ -177,6 +193,17 @@ GH_TOKEN=xxx sh scripts/release.sh
 `scripts/build.sh` 会校验 `module.prop` 与 `webroot/index.html` 中的版本号是否一致，不一致直接退出。
 
 ## 更新日志
+
+### v1.4.0（2026-12）
+
+- **四种屏幕方向**：竖屏 / 横屏 / 反向竖屏 / 反向横屏，与 Rotation 类应用对齐
+- **修「游戏内方向上下颠倒」**：横屏翻转改用系统 compat
+  `OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE`，不再硬拗 `user-rotation`
+- **修「强制竖屏不生效」**：竖屏走纯 compat 路径（`OVERRIDE_ANY_ORIENTATION`
+  + `OVERRIDE_UNDEFINED_ORIENTATION_TO_PORTRAIT`），不再与 `user-rotation lock` 打架
+- **只配置本机真装了的游戏**：安装时与首次启动各筛一次，不再一打开就是「已配置（33）」
+- 新增厂商自动识别、1039 per-UID 帧率通道、桌面包名扩到 9 家
+- **管理 App v1.5.0**：首页设备信息卡、智能诊断包导出、默认纯色背景
 
 ### v1.3.0（2026-12）
 

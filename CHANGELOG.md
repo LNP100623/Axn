@@ -4,6 +4,170 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.4.0（2026-12）
+
+#### 最重要的修复：上锁时机（这是抖动的真正根因）
+
+**必须在游戏自己完成第一次「竖屏→横屏」转向之后才上锁。**
+
+在它转完之前锁，会把那一瞬间的竖屏状态钉死，而 `fixed-to-user-rotation`
+的设计目的就是「禁止应用自己转」，钉错了就再也转不回来。
+用户看到的就是「打开游戏先跳几下，最后卡在竖屏」。
+
+真机对照（同一台机器、同一个游戏、每次彻底复位）：
+
+| 上锁时机 | 锁前角度 | 结果 |
+|---|---|---|
+| 启动后 0.0s | rot=0 | 失败，卡死竖屏 |
+| 启动后 0.2s | rot=0 | 失败，卡死竖屏 |
+| 启动后 0.4s | rot=90 | 成功，10 秒稳定 |
+| 等游戏自己转到目标角度再锁 | rot=90 | 成功，多次复现都稳定 |
+
+**只差 200ms，一个失败一个成功。** 所以不能靠固定延迟猜时机，
+现在改成观察实际角度：`mCurrentRotation == 目标` 时才上锁，最多等 5 秒。
+超时也不锁错角度，宁可继续等。
+
+#### 第二个修复：锁完只读，不要反复写
+
+早期把核验间隔压到 200ms 并在角度不符时立刻重发 `wm lock`，
+结果 60 秒跳了 100+ 次。同一台机器手工只发一次序列，40 秒纹丝不动。
+
+原因：方向锁定是 `DisplayRotation`（内存角度）、`SettingsProvider`（持久值）、
+`RotationButtonController`（监听纠正）三方持续协商的结果，
+从命令行每戳一次就触发一串连锁反应。**戳得越勤，跳得越欢。**
+
+现在的策略：每 2 秒只读核验一次；结构坏了连续 2 次才重建；
+只是角度偏要连续 10 次（约 20 秒）才重建。
+
+#### 已排除的六个嫌疑（都做过对照实验）
+
+`fixed` 清空状态、重复发 `wm lock`、`acc=0`、compat 覆盖、
+锁帧 120Hz、游戏自己写 settings（COD 根本不写）—— 都不是原因。
+
+### 方向锁定不再「玩着玩着翻一下」（本轮核心修复）
+
+真机反复复现后定位到几个互相叠加的原因，全部修掉：
+
+1. **`wm fixed-to-user-rotation enabled` 必须开（最关键）**
+   它是唯一能把显示器「钉」在某个方向的手段。只关
+   `accelerometer_rotation` 不够——游戏仍会按自己的逻辑（含陀螺仪）
+   把画面转走，表现就是「一转手机就翻」。
+   v1.3.0 的记忆里早有这条结论（`lockd_rotation_acc_override_rootcause`：
+   「加上它之后即使 acc=1 也能稳住横屏，实测 30 秒稳在 ROTATION_90」）。
+   本轮一度把它去掉，导致完全锁不住，现已恢复并加固。
+2. **`user-rotation lock` 只在方向确实没到位时才发**
+   游戏自己声明 `SCREEN_ORIENTATION_LANDSCAPE` 时天然就是 `rot=1`，
+   此时无条件 `lock 1` 反而会把它打成竖屏（实测）。
+   → 先读实际方向，已经对了就不发。
+3. **锁屏后不再被主动放弃**
+   灭屏时任务的 `visibleRequested` 会变 `false`，旧逻辑判定「没有前台全屏任务」，
+   3 轮后主动 `unlock`；解锁回来屏幕停在竖屏。
+   → 灭屏期间保持锁定不动（`on_unknown` 里加 `awake()` 判断）。
+4. **降频逻辑导致解锁后迟钝 30 秒**
+   `last_awake` 只在亮屏分支更新，一旦进入灭屏降频就再也不更新，
+   解锁后要再等满 30 秒才恢复满速轮询。
+   → 改成亮屏立即复位、灭屏每 20 轮才多睡一次。
+5. **不因 `mRotation` 读数抖动而误纠正**
+   `dumpsys window displays` 里 `mRotation=` 会出现多次（主屏 / 虚拟屏 /
+   各 DisplayArea），取第一个可能拿到非主屏的值，导致误判「跑偏」并反复重发。
+   → 额外用「`mFixedToUserRotation=true` 且 `user_rotation` 等于目标」
+   作为已锁住的证据；读主屏方向改用 `mCurrentRotation`。
+
+**实测（Redmi K90，全程不熄屏）**
+
+| 场景 | 结果 |
+|---|---|
+| 进游戏 | `ROTATION_90` 横屏朝右 |
+| **60 秒持续监测（0.5s 采样 120 次）** | **翻转 0 次** |
+| 用 `user-rotation lock 3` 强转 | 转不动（`fixed=true` 钉死） |
+| 切桌面 → 微信 → 回游戏 | 正确恢复 |
+| 下拉 / 收起状态栏 | 不受影响 |
+
+### 不再预置任何游戏
+
+`preset_games.conf` 现在只有说明和注释，安装后 `games.conf` 为**空**，
+请在管理 App 的「应用」页自己勾选。以前一打开就是「已配置（33）」的问题没有了。
+
+老用户升级时，lockd 首次启动会剔除一遍「本机没装」的条目（写 `.pruned` 标记，只做一次）。
+
+### 启动时自动清理遗留 compat
+
+v1.3.x 曾把 33 条预置全量写进 `games.conf`，于是给所有包名都开了 compat。
+升级后这些残留会污染别的游戏。现在 `prime_compat` **先清后设**：
+扫 `dumpsys platform_compat` 里所有 `=true` 的 OVERRIDE_* 项关掉，
+再按当前配置重设。实测清了 4 条残留。
+
+### 修复 BOM 导致配置读不到
+
+Windows 编辑器保存时带的 UTF-8 BOM 会让第一行包名前面多一个不可见字符，
+整行匹配不上。`load_games` 现在会主动剥掉 BOM。
+
+### 四种屏幕方向（与 Rotation 类应用对齐）
+
+管理 App 的方向选择从原来的「充电口朝左/朝右」两项，扩成四项，配置值直接沿用
+Android `Surface.ROTATION_*` 编号，读写和排查都不用换算：
+
+| 值 | 方向 | 说明 |
+|---|---|---|
+| `0` | 竖屏 | 充电口朝下，正常竖持 |
+| `1` | 横屏 | 充电口朝右，正常横持（ROTATION_90） |
+| `2` | 反向竖屏 | 充电口朝上，倒着竖持 |
+| `3` | 反向横屏 | 充电口朝左，反向横持（ROTATION_270） |
+
+**真机实测结果（Redmi K90 / HyperOS V816）**
+
+| 配置 | 实测 | 说明 |
+|---|---|---|
+| `0` 竖屏 | `rot=0` PORTRAIT | 通过 compat 实现 |
+| `1` 横屏 | `rot=1` LANDSCAPE | 系统默认横屏 |
+| `3` 反向横屏 | `rot=3` REVERSE_LANDSCAPE | 稳定 18 秒零翻转 |
+| `2` 反向竖屏 | `rot=0`（降级为竖屏） | AOSP 无 per-app 反向竖屏 override |
+
+### 竖屏/横屏走两条互斥路径（关键修复）
+
+实测发现：**compat 与 `wm user-rotation lock` 在竖屏场景下会互相打架**。
+只开 compat 能把 COD 强制成竖屏，但紧接着一条 `user-rotation lock` 会把它打回横屏。
+所以现在按方向分流：
+
+- **竖屏（0/2）**：纯 compat
+  `OVERRIDE_ANY_ORIENTATION` + `OVERRIDE_UNDEFINED_ORIENTATION_TO_PORTRAIT`，
+  **不发** `user-rotation lock`
+- **横屏（1/3）**：`fixed-to-user-rotation` + `user-rotation lock`，
+  其中 `3` 额外加 `OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE` 翻转 180°
+
+`OVERRIDE_ANY_ORIENTATION`（265464455）是关键：没有它，游戏自己声明的
+`screenOrientation` 会挡住所有方向替换。
+
+### 安装时只配置本机真装了的游戏
+
+以前把预置 33 条全量写进 `games.conf`，导致一款没装也显示「已配置（33）」。
+现在：
+
+- `customize.sh` 刷入时用 `pm list packages` 只保留已装的
+- `lockd` 首次启动还会再校一遍（老用户升级二进制不重跑安装脚本），
+  剔除后写 `.pruned` 标记，只做一次
+- 实测：33 条 → 1 条（本机只有 COD）
+
+### 管理 App v1.5.0
+
+- **首页新增设备信息卡**：品牌机型、系统版本、设备代号、安卓版本/SDK、
+  平台与 ABI、ROM 家族，带 ROOT 标记
+- **智能诊断包导出**：一次收集设备信息、方向与帧率状态、配置、最近日志，
+  末尾自动附「自动诊断」段，把能从数据直接看出的问题写成人话。
+  导出到 `Download/HyperAxn/`，报障只发一个文件
+- **默认背景改为纯色**：原来默认三分色渐变压住玻璃卡片质感，
+  纯色更干净也更省电（可在设置页切回渐变/图片）
+- 改游戏方向后自动重启 lockd（compat 只在 lockd 启动时预置）
+
+### lockd 其它
+
+- 新增厂商自动识别（Xiaomi / OPPO / vivo / Samsung / Huawei / AOSP），
+  按家族选择 `fixed-to-user-rotation` 的写法
+- 启动时探测 `set-ignore-orientation-request` 是否真能改
+  （HyperOS 上多数时候是空操作，探测到无效就跳过不浪费命令）
+- 新增 1039 per-UID 帧率覆盖通道（`Backdoor={uid, fps}`），与 1035 叠加
+- 桌面包名扩充到 9 家（含华为、荣耀、三星）
+
 ## v1.3.0（2026-12）
 
 > 本版是对方向锁定与锁帧的一次真机重测与重写。测试机：Redmi K90（`annibale`），

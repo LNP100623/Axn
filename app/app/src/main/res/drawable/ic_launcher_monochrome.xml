@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hyper Axn 单色层：系统「主题图标」会用此层自动染色，故用黑色，
+     不要改成白色（否则浅色主题下会看不见）。图形与前景保持一致。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.88"
+        android:scaleY="0.88">
+
+        <path
+            android:fillColor="#FF000000"
+            android:pathData="M37,38 h34 a12,12 0 0 1 12,12 v8 a12,12 0 0 1 -12,12 h-34 a12,12 0 0 1 -12,-12 v-8 a12,12 0 0 1 12,-12 z" />
+
+        <path
+            android:pathData="M31,32.5 A26,26 0 0 1 62.5,24.5"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="4.5"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+
+        <path
+            android:pathData="M77,75.5 A26,26 0 0 1 45.5,83.5"
+            android:strokeColor="#FF000000"
+            android:strokeWidth="4.5"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+
+        <path
+            android:fillColor="#FF000000"
+            android:pathData="M60,15.5 L69.8,26 L55.8,30.9 Z" />
+
+        <path
+            android:fillColor="#FF000000"
+            android:pathData="M48,92.5 L38.2,82 L52.2,77.1 Z" />
+    </group>
+</vector>

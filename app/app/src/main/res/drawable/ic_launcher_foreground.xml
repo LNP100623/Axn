@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hyper Axn 图标前景：横屏胶囊 + 上下旋转箭头（沿用旧版构图，箭头加强）
+     全部元素纯白 #FFFFFFFF；整体 group scale 0.88。
+     箭头相比旧版放大，让「旋转」在 48dp 下更明确。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:name="icon_content"
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.88"
+        android:scaleY="0.88">
+
+        <!-- 屏幕：白色横屏圆角胶囊 -->
+        <path
+            android:name="screen_block"
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M37,38 h34 a12,12 0 0 1 12,12 v8 a12,12 0 0 1 -12,12 h-34 a12,12 0 0 1 -12,-12 v-8 a12,12 0 0 1 12,-12 z" />
+
+        <!-- 上旋转弧 -->
+        <path
+            android:name="rotate_arc_top"
+            android:pathData="M31,32.5 A26,26 0 0 1 62.5,24.5"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="4.5"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+
+        <!-- 下旋转弧 -->
+        <path
+            android:name="rotate_arc_bottom"
+            android:pathData="M77,75.5 A26,26 0 0 1 45.5,83.5"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="4.5"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+
+        <!-- 上箭头（较旧版放大，指向旋转方向） -->
+        <path
+            android:name="rotate_arrow_top"
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M60,15.5 L69.8,26 L55.8,30.9 Z" />
+
+        <!-- 下箭头（镜像放大） -->
+        <path
+            android:name="rotate_arrow_bottom"
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M48,92.5 L38.2,82 L52.2,77.1 Z" />
+    </group>
+</vector>

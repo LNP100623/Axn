@@ -1,0 +1,37 @@
+# 构建产物（走 GitHub Release，不进 git）
+dist/
+
+# 日志（体积大、无版本价值）
+_logs/
+
+# 历史备份
+_hist/
+
+# Gradle / Android
+app/.gradle/
+app/build/
+app/app/build/
+app/local.properties
+.gradle/
+build/
+*.apk
+*.aab
+
+# Rust
+lockd-rs/target/
+
+# 签名私钥（绝不入库）
+app/signing/hyperaxn.jks
+app/signing.properties
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# 临时文件
+*.log
+*.tmp
+*.bak

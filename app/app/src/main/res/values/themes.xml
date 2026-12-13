@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.HyperAxn" parent="android:Theme.Material.NoActionBar">
+        <!-- 必须透明：Material 主题默认带不透明 windowBackground，
+             会把 Compose 绘制的渐变/背景图完全盖住 -->
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

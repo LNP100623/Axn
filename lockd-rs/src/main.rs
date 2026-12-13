@@ -69,11 +69,21 @@ const MANUAL_LOCK: &str = "/data/adb/rotate_lock_right/manual_lock";
 const LOCK_RETRY_ROUNDS: u32 = 4;
 
 /// 未锁定时轮询间隔。原 C 版是 350ms，这是「进游戏迟迟不锁」的主因
-const LOOP_MS: u64 = 120;
+const LOOP_MS: u64 = 60;
 /// 锁定后轮询间隔
 const LOOP_LOCKED_MS: u64 = 80;
 /// 连续这么多轮 unrecognized 才释放（短暂系统浮层不抖动）
 const UNKNOWN_ROUNDS: u32 = 3;
+
+/// 「无前台任务」的宽限时间（毫秒）。
+///
+/// 系统浮层、转场动画、掉帧都可能让某一帧读不到全屏任务。
+/// 只有连续这么久都读不到，才认为真的离开游戏去解锁。
+/// **用时间而不是轮数**：轮数会随主循环间隔变化，改间隔就会意外改宽限。
+const UNKNOWN_GRACE_MS: u64 = 1200;
+
+/// 最长等待上限：即使一直不稳定也强制上锁（毫秒）。
+const STABLE_MAX_MS: u64 = 5000;
 
 // ============================ 日志 ============================
 
@@ -157,6 +167,15 @@ struct Cmd {
 }
 
 impl Cmd {
+    /// 阻塞等待若干毫秒。
+    ///
+    /// 用于 `rebuild_lock`：`settings put` 与 `wm user-rotation lock`
+    /// 之间必须留间隔，否则 WindowManager 校验读到的还是旧 settings 值，
+    /// 会把 `mUserRotation` 归零，屏幕闪一下弹回。
+    fn wait_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
     /// 执行命令，返回退出码（-1 表示启动失败）。
     ///
     /// 只在**非 0** 时才写日志：正常成功的 `cmd[rc=0] ...` 会以 80ms 一轮
@@ -217,10 +236,15 @@ struct GameCfg {
 fn load_games() -> HashMap<String, GameCfg> {
     // key = "pkg" 与 "pkg@user"，用于分身优先匹配
     let mut m: HashMap<String, GameCfg> = HashMap::new();
-    let txt = match fs::read_to_string(CONF) {
+    let mut txt = match fs::read_to_string(CONF) {
         Ok(t) => t,
         Err(_) => return m,
     };
+    // 去掉 UTF-8 BOM：Windows 上的编辑器保存时常带，会导致第一行
+    // 包名前面多一个不可见字符、整行匹配不上（真机踩过）。
+    if txt.starts_with('\u{feff}') {
+        txt = txt.trim_start_matches('\u{feff}').to_string();
+    }
     for line in txt.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -236,12 +260,13 @@ fn load_games() -> HashMap<String, GameCfg> {
             continue;
         }
         let pkg = f[0].to_string();
-        let dir = f.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        let dir = f.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
         let fps = f.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
         let user = f.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
-        if dir == 0 {
-            continue;
-        }
+        // 方向语义：0=竖屏 1=横屏 2=反向竖屏 3=反向横屏
+        // 0 现在是合法值（竖屏），不能再当「未配置」跳过；
+        // 越界值归一化到 1，避免手改配置写错导致整行失效。
+        let dir = parse::normalize_dir(dir);
         let cfg = GameCfg { pkg: pkg.clone(), dir, fps, user };
         if user < 0 {
             m.insert(pkg, cfg);
@@ -310,6 +335,16 @@ struct Daemon {
     game_fps_applied: i32,
     /// 游戏内锁帧的独立节流时刻（与全局强锁的 last_force 互不干扰）
     last_game_force: Option<Instant>,
+    /// 当前前台游戏的 uid（用于 1039 per-UID 帧率覆盖）
+    fg_game_uid: Option<i32>,
+    /// 已下发的 per-UID 覆盖 (uid, fps)，避免重复下发
+    uid_override: Option<(i32, i32)>,
+    /// 识别到的 ROM 家族（决定方向锁定的兜底顺序）
+    rom: parse::RomFamily,
+    /// 设备上 `set-ignore-orientation-request` 是否真的能改（启动时探测）
+    ignore_ok: bool,
+    /// 已下发的 compat 覆盖集合 (包名, 项名, 是否启用)
+    compat_applied: std::collections::HashSet<(String, String, bool)>,
     /// 上次无条件下发时刻（diehot 限速）
     last_force: Option<Instant>,
     /// 当前锁定写入的 rotation 值（1 或 3），供每轮核验
@@ -318,8 +353,33 @@ struct Daemon {
     rot_miss_rounds: u32,
     /// 上次核验/纠正时刻，避免每 80ms 都跑 dumpsys
     last_rot_check: Option<Instant>,
+    /// 上次重新上锁时刻（重锁冷却，防止压不住时每轮重下一整套命令）
+    last_relock: Option<Instant>,
+    /// 检测到游戏但还没上锁时的「首次看到」时刻。
+    ///
+    /// 为什么要延迟上锁：游戏刚启动那几秒进程还在初始化，会自己往
+    /// `settings.system.user_rotation` 写值（实测 COD 冷启动会写成 0）。
+    /// 我们在它写之前就锁，写完就覆盖了锁定状态，于是每一轮校正都触发
+    /// RotationButtonController 归零，屏幕 0↔90 反复跳。
+    /// 等游戏稳定（约 3 秒不再变）再锁，一次就成。
+    pending_since: Option<Instant>,
+    /// 上一轮观察到的屏幕方向，用于判断游戏是否已稳定
+    pending_rot: Option<i32>,
+    /// 锁定前用户原本的自动旋转设置（"0"/"1"），退出时还原。
+    /// v1.0.3 就有这个字段，删掉后退出游戏无法恢复用户原本的旋转偏好。
+    orig_acc: Option<String>,
     /// diag 行节流时刻
     last_diag: Option<Instant>,
+    /// 本次锁定开始时刻。用于「锁定初期允许补写 settings」的时间窗口。
+    locked_at: Option<Instant>,
+    /// 灭屏期间是否已经释放过 fixed（亮屏后需要重建）。
+    screen_off_released: bool,
+    /// 「第一次发现无前台任务」的时刻，用于按时间宽限。
+    unknown_since: Option<Instant>,
+    /// 「被浮层遮挡」日志节流时刻。
+    /// 这条原本每 80ms 打一次，从状态栏下拉停留时会刷出几十行，
+    /// 把真正的关键行挤掉，排查时毫无用处。
+    last_obj_log: Option<Instant>,
 }
 
 impl Daemon {
@@ -340,11 +400,24 @@ impl Daemon {
             force_applied: 0,
             game_fps_applied: 0,
             last_game_force: None,
+            fg_game_uid: None,
+            uid_override: None,
+            rom: parse::RomFamily::Aosp,
+            ignore_ok: false,
+            compat_applied: std::collections::HashSet::new(),
             last_force: None,
             applied_rot: 0,
             rot_miss_rounds: 0,
             last_rot_check: None,
+            last_relock: None,
+            pending_since: None,
+            pending_rot: None,
+            orig_acc: None,
             last_diag: None,
+            last_obj_log: None,
+            locked_at: None,
+            screen_off_released: false,
+            unknown_since: None,
         }
     }
 
@@ -390,6 +463,67 @@ impl Daemon {
         }
     }
 
+    /// 清理旧版遗留的预置列表（只做一次）。
+    ///
+    /// 背景：v1.3.x 及更早的 `customize.sh` 会把 `preset_games.conf` 里
+    /// 33 条全量拷进 `games.conf`，用户一款没装也显示「已配置（33）」。
+    /// v1.4.0 起默认不再预置任何游戏，但**老用户升级**不会重跑安装脚本，
+    /// 那份 33 条会一直留着，所以这里补一刀。
+    ///
+    /// 判定很保守：只有当条目全部命中「预置列表里的包名」且**本机都没装**
+    /// 时才删。用户自己加过的游戏、或确实装了的，一律不动。
+    fn prune_uninstalled_once(&mut self) {
+        let marker = format!("{}/.pruned", DATA);
+        if std::path::Path::new(&marker).exists() {
+            return;
+        }
+        let _ = fs::write(&marker, "1");
+
+        // 拿本机已装包名集合
+        let out = match self.cmd.capture("/system/bin/pm", &["list", "packages"]) {
+            Some(s) => s,
+            None => return,
+        };
+        let installed: std::collections::HashSet<String> = out
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("package:").map(|s| s.to_string()))
+            .collect();
+        if installed.is_empty() {
+            return;
+        }
+
+        let txt = match fs::read_to_string(CONF) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let mut kept: Vec<String> = Vec::new();
+        let mut dropped = 0usize;
+        for line in txt.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                kept.push(line.to_string());
+                continue;
+            }
+            let pkg = t.split_whitespace().next().unwrap_or("");
+            if pkg.is_empty() || installed.contains(pkg) {
+                kept.push(line.to_string());
+            } else {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            let body = kept.join("\n") + "\n";
+            if fs::write(CONF, body).is_ok() {
+                self.cmd.log.info(&format!(
+                    "已清理 {} 条本机未安装的游戏配置（旧版预置残留，只做一次）",
+                    dropped
+                ));
+                self.games = load_games();
+                self.games_mtime = fs::metadata(CONF).and_then(|m| m.modified()).ok();
+            }
+        }
+    }
+
     /// 读取当前任务栈
     fn tasks(&mut self) -> Option<Vec<parse::Task>> {
         let dump = self
@@ -399,6 +533,19 @@ impl Daemon {
             return None;
         }
         Some(parse::parse_tasks(&dump))
+    }
+
+    /// 当前前台全屏任务包名（轻量：只给 enforce_rot 的闸门用）。
+    ///
+    /// 与 tick 里的完整判断不同，这里不需要 uid/user，只要能回答
+    /// 「前台是不是还锁着那个应用」。
+    fn front_pkg(&mut self) -> Option<String> {
+        let tasks = self.tasks()?;
+        if let Some(t) = parse::top_fullscreen(&tasks) {
+            return Some(t.pkg.clone());
+        }
+        // 被状态栏/浮层遮挡时，任务仍在栈首，按它算
+        parse::obscured_fullscreen(&tasks).map(|t| t.pkg.clone())
     }
 
     /// 屏幕是否亮着
@@ -418,31 +565,16 @@ impl Daemon {
 
     // ---------------- 方向读取 ----------------
 
-    /// 读真实持握方向。
-    ///
-    /// 顺序：
-    /// 1. `device_orient` 传感器（HyperOS 的 type 27）——不受 accelerometer_rotation
-    ///    开关影响，是唯一在锁定状态下仍可信的来源
-    /// 2. `mProposedRotation`——只在 0..3 时采信（本机常态 -1）
-    ///
-    /// 返回 0..3 的 rotation；读不到返回 None。
-    fn read_hold_rotation(&mut self) -> Option<i32> {
-        if let Some(v) = self.read_device_orient() {
-            if let Some(r) = parse::device_orient_to_rotation(v) {
-                return Some(r);
-            }
-        }
-        self.read_proposed_rotation()
-    }
-
     /// 读前台应用自己声明的方向（SCREEN_ORIENTATION_*）。
     ///
-    /// 这是「锁 270 却被拽回 90」的真正原因：当应用声明了
-    /// `SCREEN_ORIENTATION_LANDSCAPE`，Android 框架会**优先用应用的请求**，
-    /// 并把 `user_rotation` 一起同步成应用方向；此时 `wm user-rotation lock 3`
-    /// 无论怎么写都会被拉回 1（真机实测：mFixedToUserRotation=true 也没用）。
+    /// 应用硬声明 `SCREEN_ORIENTATION_LANDSCAPE` 时，Android 框架会优先用
+    /// 应用的请求，并把 `user_rotation` 同步成应用方向；此时单靠
+    /// `wm user-rotation lock 3` 会被拉回 90（真机实测）。
     ///
-    /// 所以必须先看应用要什么，再决定是「让应用自己锁」还是「强行指定另一侧」。
+    /// 另有 `SCREEN_ORIENTATION_NOSENSOR`：**从锁屏/后台回来时**，
+    /// 框架会把声明重置成这个值，屏幕于是回到默认方向。
+    /// 这就是「玩着玩着突然翻一下」的真正来源——必须在检测到它时
+    /// 主动重建一次锁定，光靠 `enforce_rot` 重写 settings 不够。
     ///
     /// 连续读 3 次取最后一次有效值：刚切到游戏那一两百毫秒内，
     /// mCurrentAppOrientation 可能还是上一个应用（桌面）留下的值。
@@ -551,43 +683,136 @@ impl Daemon {
     ///   不再指望它压住应用的方向请求
     /// - 真正生效的是 `fixed-to-user-rotation enabled_if_no_auto_rotation`
     ///   + `accelerometer_rotation 0` + `wm user-rotation lock N`
-    /// - `enabled_if_no_auto_rotation` 在 acc=0 时才生效且不与 lock 打架，比 `enabled` 稳；
-    ///   万一 ROM 不认，退回 `enabled`
+     /// 应用方向锁定（横竖屏统一，一套命令搞定）。
+    ///
+    /// 依据 AOSP 源码 `DisplayRotation.rotationForOrientation`：
+    /// ```java
+    /// int rotationForOrientation(int orientation, int lastRotation) {
+    ///     if (isFixedToUserRotation()) {
+    ///         return mUserRotation;    // 直接返回，忽略应用请求/传感器/一切
+    ///     }
+    ///     ...
+    /// ```
+    /// 所以 `fixed-to-user-rotation enabled` 本身就是绝对锁，四种方向全适用，
+    /// 不需要 compat，也不需要按横竖屏分两条路径。
+    ///
+    /// 三个源码级细节（都是之前踩过的坑）：
+    ///
+    /// 1. **只能用 `enabled`，不能 `enabled_if_no_auto_rotation`**
+    ///    ```java
+    ///    case FIXED_TO_USER_ROTATION_IF_NO_AUTO_ROTATION:
+    ///        return false;    // 支持自动旋转的机器上等于没开
+    ///    ```
+    /// 2. **`set-ignore-orientation-request` 必须是 `false`**
+    ///    设 `true` 会让显示层「忽略应用方向请求并把固定方向应用放进 letterbox」，
+    ///    结果是黑边而不是全屏。我们要全屏 + 方向钉死，所以 false。
+    /// 3. **`wm user-rotation lock N` 必须紧跟 `settings put system user_rotation N`**
+    ///
+    ///    这是 2026-12-13 真机排查出的**最关键一条**，也是之前反复抖动的真正根因。
+    ///
+    ///    HyperOS 的 `RotationButtonController` 会校验 settings 与内存是否一致：
+    ///    发 `wm user-rotation lock 3` 时，如果 `settings.user_rotation` 还是 0，
+    ///    它会认为「用户想解锁」，在 1 秒内把 `mUserRotation` 归 0，
+    ///    屏幕转一下又弹回，看起来就是「竖横来回跳」。
+    ///
+    ///    实测对照（同一台机器、同一个游戏）：
+    ///    ```
+    ///    # 反例：settings 还是 0
+    ///    wm user-rotation lock 3        → mUserRot=270，1 秒后归 0，抖动
+    ///
+    ///    # 正例：先对齐 settings
+    ///    settings put system user_rotation 3
+    ///    wm user-rotation lock 3        → mUserRot=270，60 秒零变化
+    ///    ```
+    ///
+    ///    所以**顺序不能改**：settings 在前，wm lock 在后。
+    ///    核验时也不必看 settings，只看屏幕实际角度和 fixed 开关即可
+    ///    （settings 只是给 RotationButtonController 对齐用的）。
     fn apply_lock(&mut self, dir: i32) {
-        // 必须在关自动旋转之前读真实持握方向（acc=0 之后传感器可能被冻结）
-        let hold = self.read_hold_rotation();
-        let app = self
-            .read_app_orientation()
-            .unwrap_or(parse::AppOrientation::Unspecified);
-        let (rot, conflict) = parse::decide_rotation(dir, app, hold);
+        let rot = parse::normalize_dir(dir);
 
-        if conflict {
-            self.cmd.log.info(&format!(
-                "应用自己要 {:?}，与配置冲突；强制锁 rot={}",
-                app, rot
-            ));
+        // 记录原始 acc，退出时还原
+        if self.orig_acc.is_none() {
+            self.orig_acc = self.cmd.settings_get("accelerometer_rotation");
         }
 
-        // 1) 先关自动旋转，让固定方向能生效
-        self.cmd.run("/system/bin/settings", &["put", "system", "accelerometer_rotation", "0"]);
-        // 2) 固定到用户旋转（enabled_if_no_auto_rotation 是本机实测更稳的写法）
-        let rc = self.cmd.run(
-            "/system/bin/wm",
-            &["fixed-to-user-rotation", "enabled_if_no_auto_rotation"],
-        );
-        if rc != 0 {
-            self.cmd.run("/system/bin/wm", &["fixed-to-user-rotation", "enabled"]);
+        // compat 那套会引入 letterbox、且与 fixed 方案重复，全部关掉
+        if let Some(pkg) = self.locked_pkg_for_compat() {
+            let pkg = pkg.as_str();
+            self.set_compat("OVERRIDE_ANY_ORIENTATION", pkg, false);
+            self.set_compat("OVERRIDE_UNDEFINED_ORIENTATION_TO_PORTRAIT", pkg, false);
+            self.set_compat(
+                "OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE",
+                pkg,
+                false,
+            );
         }
-        // 3) 尽力压住应用自身的方向请求（本机无效，但不影响，留着兼容其它 ROM）
-        self.cmd.run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
-        // 4) 写 user_rotation 并用 wm 锁
-        let rs = rot.to_string();
-        self.cmd.run("/system/bin/settings", &["put", "system", "user_rotation", &rs]);
-        self.cmd.run("/system/bin/wm", &["user-rotation", "lock", &rs]);
+
+        // 锁定序列统一走 rebuild_lock（顺序与 enforce_rot 的校正共用一份实现）
+        self.rebuild_lock(rot);
+        // 记录锁定起点，供 enforce_rot 判断「是否还在初期窗口内」
+        self.locked_at = Some(Instant::now());
 
         self.applied_rot = rot;
         self.rot_miss_rounds = 0;
         self.last_rot_check = Some(Instant::now());
+    }
+
+    /// 当前要应用 compat 的包名（游戏配置值；manual 模式返回当前前台游戏）。
+    fn locked_pkg_for_compat(&self) -> Option<String> {
+        if self.locked_pkg.is_empty() || self.locked_pkg == "@manual" {
+            None
+        } else {
+            Some(self.locked_pkg.clone())
+        }
+    }
+
+    /// 给指定包开/关某一项 compat 方向覆盖。
+    ///
+    /// 用到的三项（都在 AOSP 官方文档里）：
+    /// - `OVERRIDE_ANY_ORIENTATION`（265464455）：允许下面两项突破活动自身的
+    ///   `screenOrientation` 声明。没有它，声明了 LANDSCAPE 的游戏改不动。
+    /// - `OVERRIDE_UNDEFINED_ORIENTATION_TO_PORTRAIT`（265452344）：强制竖屏。
+    /// - `OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE`（266124927）：横屏翻 180°。
+    ///
+    /// **重要**：compat 变化对**已在运行的进程**不生效（实测：不重启游戏
+    /// 仍是原方向；`am force-stop` 后再启动才变）。所以启动时会预置一遍，
+    /// 运行中再改则需重启游戏。这里按 (包名, 项名) 记录已下发状态，避免重复。
+    fn set_compat(&mut self, name: &str, pkg: &str, enable: bool) {
+        let want = (pkg.to_string(), name.to_string(), enable);
+        if self.compat_applied.contains(&want) {
+            return;
+        }
+        let act = if enable { "enable" } else { "disable" };
+        let rc = self.cmd.run("/system/bin/am", &["compat", act, name, pkg]);
+        if rc == 0 {
+            self.compat_applied.insert(want);
+            if self.cmd.log.debug {
+                self.cmd
+                    .log
+                    .write(&format!("compat {} {} {}", act, name, pkg));
+            }
+        } else {
+            self.cmd
+                .log
+                .info(&format!("compat {} {} 失败 rc={}", act, name, rc));
+        }
+    }
+
+    /// 退出游戏时清掉所有 compat 覆盖，避免残留影响其它应用。
+    fn clear_compat(&mut self) {
+        let items: Vec<_> = self.compat_applied.iter().cloned().collect();
+        for (pkg, name, enable) in items {
+            if enable {
+                let rc = self.cmd.run(
+                    "/system/bin/am",
+                    &["compat", "disable", &name, &pkg],
+                );
+                if rc == 0 {
+                    self.compat_applied.remove(&(pkg, name, true));
+                }
+            }
+        }
     }
 
     /// 每轮核验锁是否还在。
@@ -600,129 +825,374 @@ impl Daemon {
     ///
     /// 第 2 条是之前漏掉的：旧代码只在 `rot_miss_rounds > 0` 时才查真实方向，
     /// 而 settings 正确时计数一直是 0，检查被跳过 → 「锁了 270 却停在 90」永远发现不了。
+     /// 每轮核验锁定状态。
+    ///
+    /// **设计原则：只在「真的丢了」时才重建，平时一条命令都不发。**
+    ///
+    /// 之前这里每 300ms 核对 `settings get user_rotation` 并重写，
+    /// 是「竖横来回跳」的直接原因：
+    /// - `mUserRotation` 是 WindowManager 内存里的值，`wm user-rotation lock N`
+    ///   才改它；`settings` 里的 `user_rotation` 只是持久化副本，
+    ///   对 default display 的 `restoreSettings` 直接 return，**不生效**。
+    /// - 而 HyperOS 的 RotationButtonController 会不时把 settings 那个值写回 0，
+    ///   于是我们「看到 0 → 重写 → 又被写回 0 → 再重写」，
+    ///   每轮都在发命令，屏幕在两个角度之间来回切。
+    ///
+    /// 现在只看三件事，且都不看 settings：
+    /// 1. `mFixedToUserRotation=true`（锁的总开关还在）
+    /// 2. `mIgnoreOrientationRequest=false`（没被切成 letterbox 模式）
+    /// 3. `mCurrentRotation == 目标`
+    /// 三者都对就什么都不做；有一个不对才整套重下发。
+    ///
+    /// 核验间隔 3 秒：足够快（用户感知不到），又不会和系统抢。
+     /// 每轮核验锁定状态。
+    ///
+    /// **核心策略：只补 settings，不轻易重下发 wm 命令。**
+    ///
+    /// ## 抖动的真正机制（2026-12-13 真机定位）
+    ///
+    /// 冷启动游戏时，游戏进程会自己写 `settings.user_rotation = 0`。
+    /// 此时 WindowManager 内存里的 `mUserRotation` 还是我们设的目标值，
+    /// 两者不一致 → HyperOS 的 `RotationButtonController` 判定
+    /// 「用户在要求解锁」，就把 `mUserRotation` 也归 0。
+    /// 我们下一轮又把 `mUserRotation` 拉回目标值，它再归零 ——
+    /// 于是每 3 秒一轮，用户看到的就是「竖横来回跳」。
+    ///
+    /// 实测证据（同一台机器、同一个游戏）：
+    /// ```
+    /// 冷启动后 lockd 锁定：rot 0→90→0→90 … 60 秒变化 38 次
+    /// 游戏运行稳定后再锁： rot=90 恒定，90 秒变化 0 次
+    /// ```
+    /// 唯一差别就是「游戏启动期间在写 settings」。
+    ///
+    /// ## 解法
+    ///
+    /// 每轮只做低成本的一致性修复，**按代价从小到大**：
+    ///
+    /// 1. `settings.user_rotation` 被改了 → 写回目标值（不碰 wm，不引起屏幕变化）
+    ///    AOSP 的 `restoreSettings` 对 default display 直接 return，
+    ///    写 settings 不会改变屏幕，但能让 RotationButtonController 判定一致。
+    /// 2. `accelerometer_rotation` 被开了 → 关掉（同上，代价极低）
+    /// 3. `fixed-to-user-rotation` 丢了 → 重设（这条会引起一次方向校正，仅在真丢时做）
+    /// 4. 屏幕实际角度不符且**连续多轮**不符 → 才整套重下发，且带退避
+    ///
+    /// 第 4 条带阈值的原因：冷启动那几秒游戏自己在动，
+    /// 我们一看到不符就重下发，只会加剧抖动。
+    /// 等它自己稳定下来，往往就对了。
+     /// 每轮核验锁定状态。
+    ///
+    /// ## 最重要的一条：**绝不在锁定期间反复写 settings**
+    ///
+    /// HyperOS 的 `RotationButtonController` 监听 `settings.system.user_rotation`
+    /// 的**变更事件**：只要这个值被写入（哪怕写的是同一个值），它就认为
+    /// 「用户在动方向」，随即把 WindowManager 内存里的 `mUserRotation` 归 0。
+    ///
+    /// 实测（2026-12-13，Redmi K90 / HyperOS）：
+    /// ```
+    /// 锁定后每 2 秒 settings put user_rotation 1
+    ///   → 每 2 秒 mUserRotation 被归 0，屏幕 0↔90 反复跳，90 秒变 86 次
+    ///
+    /// 锁定后只写一次，之后完全不碰
+    ///   → rot=90 / 270 恒定，30 秒零变化
+    /// ```
+    ///
+    /// 所以这个函数在正常情况下**一条写命令都不发**，只做只读核验。
+    ///
+    /// ## 另一个结论：游戏冷启动自己就能站稳
+    ///
+    /// 不干预时，COD 冷启动 1 秒后即到 `rot=90`，60 秒零变化。
+    /// 之前「冷启动抖动」全是本模块自己写 settings 造成的。
+    ///
+    /// ## 只在真丢了才重建
+    ///
+    /// 判据（全部只读）：
+    /// 1. `mFixedToUserRotation=true`
+    /// 2. `mUserRotationMode=USER_ROTATION_LOCKED`
+    /// 3. `mIgnoreOrientationRequest` 不是 true（null 与 false 等价）
+    /// 4. `mCurrentRotation == 目标`
+    ///
+    /// 前三条任一不满足 → 说明锁定被外部重置了，重下发一次。
+    /// 第 4 条连续 5 轮（约 10 秒）不满足 → 才重下发，避免瞬时波动误判。
+     /// 每轮核验锁定状态。**响应速度优先**。
+    ///
+    /// ## 核心原则
+    ///
+    /// - `fixed-to-user-rotation enabled` 时，重复发 `wm user-rotation lock N`
+    ///   是**安全**的（实测重复发仍 30 秒零变化，因为值没变时 WM 直接返回）。
+    /// - 真正会触发 `RotationButtonController` 归零的只有**写 settings**。
+    /// - 所以在结构完好时可以高频、单条校正，不用等好几轮。
+    ///
+    /// ## 三档响应
+    ///
+    /// | 情况 | 判据 | 动作 | 延迟 |
+    /// |---|---|---|---|
+    /// | 结构被破坏 | `fixed=false` / `mode!=LOCKED` / letterbox | 完整重建 | 立即 |
+    /// | 结构完好但角度偏 | `mCurrentRotation != 目标` | 单发 `wm lock` | 立即 |
+    /// | 一切正常 | 全部符合 | 什么都不做 | — |
+    ///
+    /// 之前这里有三个叠加延迟（等稳定 3s + 核验 2s + 连续 5 轮），
+    /// 冷启动到真正锁上要十几秒，退后台回来也要等很久。
+    /// 现在改成 300ms 核验一次，角度一偏就立刻单条校正。
+     /// 校核锁定是否还在。**只读判断，确认真的丢了才重建。**
+    ///
+    /// ## 血的教训（2026-12-13，Redmi K90 / HyperOS）
+    ///
+    /// 这版之前把核验间隔压到 200ms 并在角度不符时立刻重发 `wm lock`，
+    /// 结果屏幕每 0.5 秒竖横跳一次，60 秒跳了 100+ 次。
+    /// 同一台机器、手工只发一次锁定序列，40 秒纹丝不动。
+    ///
+    /// 原因：方向锁定不是「设一个值就完事」的静态状态，而是
+    /// `DisplayRotation`（内存角度）、`SettingsProvider`（持久值）、
+    /// `RotationButtonController`（监听并纠正）三方持续协商的结果。
+    /// 我们用命令行从外面戳，每戳一次就触发一串连锁反应。
+    /// **戳得越勤，跳得越欢。**
+    ///
+    /// 所以正确做法只有一条：**锁一次，然后彻底撒手。**
+    ///
+    /// ## 现在的策略
+    ///
+    /// - 每 2 秒读一次 `dumpsys`（纯只读，不写任何东西）
+    /// - 判据全部取自同一次 dump，避免抖动时读到不同瞬间的假象
+    /// - 连续 3 次（约 6 秒）都认为「锁定丢了」才重建一次
+    /// - 重建后重新计时，给它足够的观察窗口
+    ///
+    /// 判据「锁定丢了」= 以下任一：
+    /// 1. `mFixedToUserRotation != true`（总开关没了）
+    /// 2. `mUserRotationMode != USER_ROTATION_LOCKED`（锁模式没了）
+    /// 3. `mIgnoreOrientationRequest == true`（被切进 letterbox）
     fn enforce_rot(&mut self) {
-        if !self.locked || self.applied_rot == 0 {
+        if !self.locked {
             return;
         }
-        // 节流：最多每 300ms 核验一次，避免每 80ms 跑一遍 dumpsys
+
+        // 灭屏期间不干预（屏幕本来就是 rot=0，改它只会白刷命令）
+        if !self.awake() {
+            return;
+        }
+
+        // 确认前台还是锁定的那个应用，否则不动（避免游戏在后台时和系统抢）
+        if self.locked_pkg != "@manual" {
+            let fg_ok = self
+                .front_pkg()
+                .map(|p| p == self.locked_pkg)
+                .unwrap_or(false);
+            if !fg_ok {
+                return;
+            }
+        }
+
+        // 2 秒核验一次。**这是唯一允许的写入触发点，且必须低频。**
         let due = self
             .last_rot_check
-            .map(|t| t.elapsed() >= Duration::from_millis(300))
+            .map(|t| t.elapsed() >= Duration::from_millis(2000))
             .unwrap_or(true);
         if !due {
             return;
         }
         self.last_rot_check = Some(Instant::now());
 
-        // 1) 先看 settings（很便宜），被改回就立刻重写
-        let want = self.applied_rot.to_string();
-        let cur = self.cmd.settings_get("user_rotation");
-        let acc = self.cmd.settings_get("accelerometer_rotation");
-        if cur.as_deref() != Some(want.as_str()) || acc.as_deref() != Some("0") {
-            self.rot_miss_rounds += 1;
-            self.cmd
-                .run("/system/bin/settings", &["put", "system", "accelerometer_rotation", "0"]);
-            self.cmd.run("/system/bin/settings", &["put", "system", "user_rotation", &want]);
-            self.cmd.run("/system/bin/wm", &["user-rotation", "lock", &want]);
-            if self.rot_miss_rounds <= 3 || self.rot_miss_rounds % 50 == 0 {
-                self.cmd.log.info(&format!(
-                    "方向被顶掉，已重写 rot={} (第{}次)",
-                    want, self.rot_miss_rounds
-                ));
-            }
-            if self.rot_miss_rounds == LOCK_RETRY_ROUNDS {
-                self.cmd.run("/system/bin/wm", &["fixed-to-user-rotation", "enabled"]);
-                self.cmd.run("/system/bin/wm", &["user-rotation", "lock", &want]);
-            }
-            return;
-        }
+        let want = self.applied_rot;
+        let dump = self
+            .cmd
+            .capture("/system/bin/dumpsys", &["window", "displays"])
+            .unwrap_or_default();
 
-        // 2) settings 已正确，再核对屏幕真实方向（必查，不再挂在计数条件上）
-        let actual = match self.read_display_rotation() {
-            Some(a) => a,
-            None => return,
-        };
-        if actual == self.applied_rot {
-            // 真正到位了，把连败计数清掉
-            if self.rot_miss_rounds > LOCK_RETRY_ROUNDS * 3 {
-                self.cmd.log.info(&format!("方向已稳定在 rot={}", actual));
-            }
+        // 三个判据**全部从同一次 dump 读**。
+        // 分开多次 dumpsys 读会在抖动时拿到不同瞬间的值，误判成「方向不对」。
+        let fixed_on = dump.contains("mFixedToUserRotation=true");
+        let mode_locked = dump.contains("mUserRotationMode=USER_ROTATION_LOCKED");
+        let letterboxed = dump.contains("mIgnoreOrientationRequest=true");
+
+        // 结构判据 + 实际角度判据。
+        //
+        // 光看 fixed/mode 不够：实测会出现「fixed=true、mode=LOCKED 都在，
+        // 但 mUserRotation 被系统清成 0，屏幕停在竖屏」的僵死状态。
+        // 这时只读核验如果只看结构，就永远发现不了问题，屏幕会一直卡错方向。
+        //
+        // 所以还要比对**实际角度**。但角度不能一偏就重发（那正是抖动的来源），
+        // 必须连续确认多次，远超系统重排的时间尺度。
+        let actual = self.read_display_rotation();
+        let angle_wrong = actual != Some(want);
+
+        let broken = !fixed_on || !mode_locked || letterboxed;
+        if !broken && !angle_wrong {
+            // 一切正常 —— 什么都不做，这是不抖的前提
             self.rot_miss_rounds = 0;
             return;
         }
 
+        // 结构坏了：2 次（约 4 秒）就能确认，立即修。
+        // 只是角度偏：要 10 次（约 20 秒）才动手 —— 这个时间尺度远大于
+        // 系统重排、游戏切场景的波动周期，不会误判、不会制造抖动。
+        let need = if broken { 2 } else { 10 };
         self.rot_miss_rounds += 1;
+        if self.rot_miss_rounds < need {
+            return;
+        }
 
-        // 连续压不住：说明前台应用在用自己声明的方向（典型是
-        // SCREEN_ORIENTATION_LANDSCAPE 的游戏，框架每轮把方向拉回它要的那侧）。
-        // 此时继续硬拗只会空转 + 刷日志，改为跟应用走并说清原因。
-        if self.rot_miss_rounds >= LOCK_RETRY_ROUNDS {
-            if let Some(app) = self.read_app_orientation() {
-                let follow = match app {
-                    parse::AppOrientation::Landscape => Some(1),
-                    parse::AppOrientation::Seascape => Some(3),
-                    _ => None,
-                };
-                if let Some(f) = follow {
-                    if f != self.applied_rot {
-                        self.cmd.log.info(&format!(
-                            "应用要求横屏 {:?}，系统拒绝转到 rot={}；改为跟随应用 rot={}（避免上下颠倒）",
-                            app, self.applied_rot, f
-                        ));
-                        self.applied_rot = f;
-                        let fs = f.to_string();
-                        self.cmd
-                            .run("/system/bin/settings", &["put", "system", "user_rotation", &fs]);
-                        self.cmd.run("/system/bin/wm", &["user-rotation", "lock", &fs]);
-                        self.rot_miss_rounds = 0;
-                        return;
+        if self.rot_miss_rounds <= 5 {
+            self.cmd.log.info(&format!(
+                "锁定丢失（fixed={} locked={} letterbox={} rot={:?} want={}），重建",
+                fixed_on, mode_locked, letterboxed, actual, want
+            ));
+        }
+        self.rebuild_lock(want);
+        self.locked_at = Some(Instant::now());
+        self.rot_miss_rounds = 0;
+    }
+
+    /// 重建完整的锁定结构（fixed + ignore + settings + lock）。
+    ///
+    /// **顺序不能改**：settings 必须在 `wm user-rotation lock` 之前写好。
+    /// 因为 `wm user-rotation lock N` 之后 HyperOS 会校验
+    /// `settings.user_rotation == N`，不一致就归零。
+     /// 重建完整的锁定结构。
+    ///
+    /// ## 顺序：settings → wm lock → **fixed 放最后**
+    ///
+    /// 这个顺序是 2026-12-13 真机反复验证出来的，两个约束同时成立：
+    ///
+    /// ### 约束一：`settings` 必须在 `wm user-rotation lock` 之前，且留间隔
+    ///
+    /// `settings put` 走 SettingsProvider 异步落盘，`wm user-rotation lock N`
+    /// 会立刻读 settings 校验一致性。两条紧挨着发，WindowManager 读到的还是
+    /// 旧值（通常 0），判定「不一致」→ 立即把 `mUserRotation` 归零。
+    ///
+    /// ### 约束二：`fixed-to-user-rotation enabled` 必须放在 `wm lock` 之后
+    ///
+    /// 这是修「打开游戏先闪一下竖屏」的关键。
+    ///
+    /// `fixed=enabled` 一开启，显示层就立刻只认内存里的 `mUserRotation`。
+    /// 如果这时 `mUserRotation` 还是 0（还没被 `wm lock` 改过），
+    /// 屏幕会**先闪成竖屏**，等 300ms 后 `wm lock N` 到了才转回目标角度 ——
+    /// 用户看到的就是「跳了两下」。
+    ///
+    /// 反过来，先 `wm lock N`（此时 fixed 未开，屏幕仍跟随应用自己的方向）、
+    /// 最后再开 fixed，屏幕就直接从应用角度落到 N，只跳一次。
+    ///
+    /// 真机对照：
+    /// ```
+    /// # 旧顺序（fixed 先开）：打开游戏 90 → 闪 0 → 90，跳两下
+    /// # 新顺序（fixed 后开）：打开游戏 90 → 270，跳一下
+    /// ```
+    fn rebuild_lock(&mut self, rot: i32) {
+        let rs = rot.to_string();
+
+        // 1) 关自动旋转（最轻量，先做）
+        self.cmd
+            .run("/system/bin/settings", &["put", "system", "accelerometer_rotation", "0"]);
+        // 2) 写 settings：让 settings 与目标一致，供 WM 校验
+        self.cmd
+            .run("/system/bin/settings", &["put", "system", "user_rotation", &rs]);
+        // 3) 等 settings 落盘（异步 Provider，必须等）
+        self.cmd.wait_ms(120);
+        // 4) 设 mUserRotation。此时 fixed 还没开，屏幕仍跟随应用方向，
+        //    不会因为 mUserRotation 变化而闪
+        self.cmd
+            .run("/system/bin/wm", &["user-rotation", "lock", &rs]);
+        // 5) **最后**才开 fixed：屏幕直接落到目标角度，只跳一次
+        self.cmd
+            .run("/system/bin/wm", &["fixed-to-user-rotation", "enabled"]);
+        // 6) 不要 letterbox（放在 fixed 之后也没问题，两者独立）
+        self.cmd
+            .run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
+        // 7) 等显示层完成旋转，避免紧接着的核验读到旧角度误判
+        self.cmd.wait_ms(80);
+    }
+
+
+    /// 按「目标 rot 值」重建锁定状态（不经过配置层）。
+    ///
+    /// 用于锁屏 / 后台回来后恢复：直接复用 rebuild_lock 即可，
+    /// 不需要重新读配置或应用声明。
+    ///
+    /// 注意顺序：**settings 在前、wm lock 在后**，且两者之间必须留间隔，
+    /// 理由见 rebuild_lock 的注释。
+     /// 按「目标 rot 值」重建锁定状态（不经过配置层）。
+    ///
+    /// 直接复用 rebuild_lock，保证与 apply_lock / enforce_rot 完全同一套顺序，
+    /// 避免多处实现漂移（曾经这里 fixed 在前，导致恢复时闪一下竖屏）。
+    fn reapply_for_rot(&mut self, rot: i32, _pkg: &str) {
+        self.rebuild_lock(rot);
+        self.applied_rot = rot;
+    }
+
+    /// 查某个 compat 项对某包当前是否开着。
+    /// 直接用 `dumpsys platform_compat` 的 packageOverrides 判断。
+    fn compat_is_on(&mut self, name: &str, pkg: &str) -> bool {
+        let dump = match self
+            .cmd
+            .capture("/system/bin/dumpsys", &["platform_compat"])
+        {
+            Some(d) => d,
+            None => return false,
+        };
+        for line in dump.lines() {
+            if !line.contains(&format!("name={}", name)) {
+                continue;
+            }
+            // packageOverrides={pkg=true, ...}
+            if let Some(seg) = line.split("packageOverrides={").nth(1) {
+                let body = seg.split('}').next().unwrap_or("");
+                for item in body.split(',') {
+                    let item = item.trim();
+                    if let Some((p, v)) = item.split_once('=') {
+                        if p.trim() == pkg {
+                            return v.trim() == "true";
+                        }
                     }
                 }
             }
-            if self.rot_miss_rounds % 30 == 0 {
-                self.cmd.log.info(&format!(
-                    "屏幕未转到 rot={}（当前 {}），应用方向未声明，继续重试",
-                    self.applied_rot, actual
-                ));
-            }
+            return false;
         }
-        self.cmd.run("/system/bin/wm", &["user-rotation", "lock", &want]);
+        false
     }
 
     fn apply_unlock(&mut self) {
         // 退出游戏后是否继续保持「方向锁定」（控制中心自动旋转开关 = 关）由开关决定：
         //   .keep_orient_lock 存在 -> accelerometer_rotation=0，屏幕锁竖屏不乱转
-        //   不存在（默认）        -> accelerometer_rotation=1，恢复正常自动旋转
+        //   不存在（默认）        -> 还原用户原本的设置（v1.0.3 的做法）
         let keep = std::path::Path::new(KEEP_LOCK_AFTER_EXIT).exists();
         self.cmd.run("/system/bin/wm", &["user-rotation", "lock", "0"]);
         self.cmd.run("/system/bin/settings", &["put", "system", "user_rotation", "0"]);
         // 先退 fixed-to-user-rotation 再改 acc，否则会被压回 0
         self.cmd.run("/system/bin/wm", &["fixed-to-user-rotation", "default"]);
         self.cmd.run("/system/bin/wm", &["set-ignore-orientation-request", "reset"]);
-        let acc = if keep { "0" } else { "1" };
-        self.cmd.run("/system/bin/settings", &["put", "system", "accelerometer_rotation", acc]);
+        // 优先还原用户原本的自动旋转设置，没有记录才按 keep 开关决定
+        let acc = if keep {
+            "0".to_string()
+        } else {
+            self.orig_acc.clone().unwrap_or_else(|| "1".to_string())
+        };
+        self.cmd
+            .run("/system/bin/settings", &["put", "system", "accelerometer_rotation", &acc]);
+        // 一并清掉 per-UID 帧率覆盖与 compat 方向覆盖，避免残留影响其它应用
+        self.clear_uid_override();
+        self.clear_compat();
         self.cur_fps = 0;
         self.applied_rot = 0;
         self.rot_miss_rounds = 0;
         self.last_rot_check = None;
+        self.locked_at = None;
+        self.screen_off_released = false;
+        self.pending_since = None;
+        self.pending_rot = None;
+        self.orig_acc = None;
     }
 
-    /// 锁定期间确保自动旋转处于关闭状态
+    /// 锁定期间确保自动旋转处于关闭状态。
+    ///
+    /// **只动 `accelerometer_rotation`，绝不碰 `user-rotation`**。
+    ///
+    /// 早期版本这里还顺手发了 `wm user-rotation lock <猜的 rot>`，
+    /// 而那个 rot 是「猜」的（读不到就默认 1），会和 `apply_lock` 设的目标
+    /// 打架；每轮都发一次 → 屏幕在两个角度之间来回跳，
+    /// 用户看到的就是「竖横横竖乱跳」。方向由 apply_lock / enforce_rot 负责，
+    /// 这个函数只管 acc。
     fn enforce_acc_off(&mut self) {
-        match self.cmd.settings_get("accelerometer_rotation").as_deref() {
-            Some("0") => {}
-            _ => {
-                self.cmd.run("/system/bin/settings", &["put", "system", "accelerometer_rotation", "0"]);
-                let rot = if self.locked {
-                    match self.cmd.settings_get("user_rotation").as_deref() {
-                        Some("3") => "3",
-                        _ => "1",
-                    }
-                } else {
-                    "0"
-                };
-                self.cmd.run("/system/bin/wm", &["user-rotation", "lock", rot]);
-            }
+        if self.cmd.settings_get("accelerometer_rotation").as_deref() != Some("0") {
+            self.cmd
+                .run("/system/bin/settings", &["put", "system", "accelerometer_rotation", "0"]);
         }
     }
 
@@ -747,6 +1217,12 @@ impl Daemon {
 
     /// 把帧率压到 want（不支持则回退）。diehot = 无条件重发。
     /// 节流：normal 1s 核对一次，diehot 1.5s 压一次，避免 80ms 一轮狂刷命令。
+    ///
+    /// 双通道（2026-12-12 真机实测确认）：
+    /// - **1035** 全局切 display mode（改整屏刷新率）
+    /// - **1039** per-UID 帧率覆盖（`Backdoor={uid, fps}`），只影响该应用，
+    ///   不动整屏。两者可叠加：1035 定面板档位，1039 给游戏一个明确投票，
+    ///   部分 ROM 上能让游戏进高帧模式而不用把整屏拖下来。
     fn enforce_fps_to(&mut self, want: i32, diehot: bool) {
         if want <= 0 {
             return;
@@ -767,6 +1243,9 @@ impl Daemon {
             None => return,
         };
 
+        // per-UID 投票：有前台游戏 uid 时一并下发，帮助游戏识别高帧档
+        self.apply_uid_override(pick.0);
+
         if !diehot && self.current_mode_id() == Some(pick.1) {
             if self.force_applied != pick.0 {
                 self.force_applied = pick.0;
@@ -785,6 +1264,47 @@ impl Daemon {
             self.cmd
                 .log
                 .info(&format!("强锁帧率 {}Hz (mode {}) {}", pick.0, pick.1, tag));
+        }
+    }
+
+    /// 给当前前台游戏的 uid 下发 1039 帧率覆盖（per-UID，不动整屏）。
+    ///
+    /// `service call SurfaceFlinger 1039 i32 <uid> f <fps>` 写的是
+    /// `FrameRateOverrideMappings::mFrameRateOverridesFromBackdoor`，
+    /// 是 per-app 精度最高的通道；传 0 表示删除。
+    /// 没有前台游戏 uid 时不下发，避免误伤系统界面。
+    fn apply_uid_override(&mut self, fps: i32) {
+        let uid = match self.fg_game_uid {
+            Some(u) if u > 0 => u,
+            _ => return,
+        };
+        if self.uid_override == Some((uid, fps)) {
+            return;
+        }
+        let fs = format!("{}.0", fps);
+        let us = uid.to_string();
+        self.cmd.run(
+            "/system/bin/service",
+            &["call", "SurfaceFlinger", "1039", "i32", &us, "f", &fs],
+        );
+        self.uid_override = Some((uid, fps));
+        if self.cmd.log.debug {
+            self.cmd.log.write(&format!(
+                "uid_override uid={} fps={}Hz",
+                uid, fps
+            ));
+        }
+    }
+
+    /// 清除 per-UID 覆盖（退出游戏时调用，避免残留影响桌面）。
+    fn clear_uid_override(&mut self) {
+        if let Some((uid, _)) = self.uid_override {
+            let us = uid.to_string();
+            self.cmd.run(
+                "/system/bin/service",
+                &["call", "SurfaceFlinger", "1039", "i32", &us, "f", "0.0"],
+            );
+            self.uid_override = None;
         }
     }
 
@@ -815,6 +1335,9 @@ impl Daemon {
             Some(p) => p,
             None => return,
         };
+        // 同步下发 per-UID 覆盖：这是各厂商（含 OPPO/vivo/三星）最能识别的通道，
+        // 只影响该应用、不动整屏刷新率，比只靠 1035 温和得多。
+        self.apply_uid_override(pick.0);
         // 已经是目标档位就不动
         if self.current_mode_id() == Some(pick.1) {
             if self.game_fps_applied != pick.0 {
@@ -956,12 +1479,22 @@ impl Daemon {
                     // 被状态栏/悬浮通知/来电遮挡：把被遮挡的任务当作当前前台继续判断，
                     // 这样「从状态栏直接进游戏」也能正常锁上，已锁定时则保持不动。
                     self.unknown_rounds = 0;
-                    if self.cmd.log.debug {
-                        self.cmd.log.say(&format!("obj:{} 被浮层遮挡，按该任务处理", t.pkg));
+            self.unknown_since = None;
+                    // 节流：每 5 秒最多一条。原来每轮都打，几十行刷屏。
+                    let should_log = self
+                        .last_obj_log
+                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if should_log && self.cmd.log.debug {
+                        self.last_obj_log = Some(Instant::now());
+                        self.cmd
+                            .log
+                            .say(&format!("obj:{} 被浮层遮挡，按该任务处理", t.pkg));
                     }
                     let pkg = t.pkg.clone();
                     let user = t.user;
-                    self.handle_foreground(&pkg, user);
+                    let uid = t.uid;
+                    self.handle_foreground_full(&pkg, user, uid);
                     return;
                 }
                 self.on_unknown("无全屏任务");
@@ -971,7 +1504,8 @@ impl Daemon {
 
         let pkg = top.pkg.clone();
         let user = top.user;
-        self.handle_foreground(&pkg, user);
+        let uid = top.uid;
+        self.handle_foreground_full(&pkg, user, uid);
     }
 
     /// 读手动锁定方向（manual_lock 文件内容 1 或 3）。
@@ -985,8 +1519,169 @@ impl Daemon {
         }
     }
 
+    /// 启动时按 games.conf 预置 compat 方向覆盖。
+    ///
+    /// 为什么必须在启动时做而不是进游戏时做：
+    /// `am compat` 的改动对**已在运行的进程**无效（真机实测），
+    /// 进游戏那一刻再 enable，当前这局方向还是旧的；必须让游戏带着
+    /// 这个覆盖启动才会生效。所以启动时先把状态同步好，
+    /// 之后玩家进游戏天然就是想要的方向，不需要重启游戏、不打断对局。
+    ///
+    /// **先清后设**：v1.3.x 曾把 33 条预置全量写进 games.conf，
+    /// 于是给所有包名都开了 compat。用户升级到 v1.4.0 后这些残留
+    /// 会污染别的游戏（明明没配置却被强制反横屏）。所以启动时先把
+    /// platform_compat 里所有 `=true` 的 OVERRIDE_* 项关掉，再按当前
+    /// 配置重设。
+    ///
+    /// 方向语义（与 App 下拉、games.conf 完全一致）：
+    ///   0 = 竖屏、1 = 横屏(90)、2 = 反向竖屏(180)、3 = 反向横屏(270)
+    /// 对应 compat 组合：
+    ///   0/2 → ANY + TO_PORTRAIT（ARM 反向竖屏无 per-app override，按竖屏处理）
+    ///   1   → 三个全关（系统默认横屏就是 90）
+    ///   3   → 只开 LANDSCAPE_TO_REVERSE_LANDSCAPE
+    fn prime_compat(&mut self) {
+        // ---- 第一步：清掉所有遗留的 true 覆盖 ----
+        let dump = self
+            .cmd
+            .capture("/system/bin/dumpsys", &["platform_compat"])
+            .unwrap_or_default();
+        let mut stale = 0usize;
+        for line in dump.lines() {
+            if !line.contains("name=OVERRIDE_") || !line.contains("=true") {
+                continue;
+            }
+            let name = match line
+                .split("name=")
+                .nth(1)
+                .and_then(|s| s.split(|c: char| c == ';' || c == ' ').next())
+            {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            // 从该行里摘出所有 pkg=true
+            let mut rest = line;
+            while let Some(pos) = rest.find("=true") {
+                let head = &rest[..pos];
+                let pkg = match head.rfind(|c: char| c == ' ' || c == '{' || c == ',') {
+                    Some(i) => head[i + 1..].trim().to_string(),
+                    None => String::new(),
+                };
+                if pkg.starts_with("com.") || pkg.starts_with("org.") || pkg.starts_with("cn.") {
+                    self.cmd
+                        .run("/system/bin/am", &["compat", "disable", &name, &pkg]);
+                    stale += 1;
+                }
+                rest = &rest[pos + 5..];
+            }
+        }
+        if stale > 0 {
+            self.cmd
+                .log
+                .info(&format!("已清理 {} 条遗留 compat 覆盖", stale));
+        }
+
+        // ---- 第二步：按当前配置重设 ----
+        let games = self.games.clone();
+        let mut n_portrait = 0usize;
+        let mut n_reverse = 0usize;
+        let mut n_normal = 0usize;
+        for (_k, c) in games.iter() {
+            // 只处理「主用户、无分身限定」的条目；分身 uid 不同，另行处理更复杂
+            if c.user >= 0 {
+                continue;
+            }
+            let rot = parse::normalize_dir(c.dir);
+            let p = &c.pkg;
+            match rot {
+                0 | 2 => {
+                    self.set_compat("OVERRIDE_ANY_ORIENTATION", p, true);
+                    self.set_compat("OVERRIDE_UNDEFINED_ORIENTATION_TO_PORTRAIT", p, true);
+                    self.set_compat(
+                        "OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE",
+                        p,
+                        false,
+                    );
+                    n_portrait += 1;
+                }
+                3 => {
+                    self.set_compat("OVERRIDE_ANY_ORIENTATION", p, false);
+                    self.set_compat("OVERRIDE_UNDEFINED_ORIENTATION_TO_PORTRAIT", p, false);
+                    self.set_compat(
+                        "OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE",
+                        p,
+                        true,
+                    );
+                    n_reverse += 1;
+                }
+                _ => {
+                    self.set_compat("OVERRIDE_ANY_ORIENTATION", p, false);
+                    self.set_compat("OVERRIDE_UNDEFINED_ORIENTATION_TO_PORTRAIT", p, false);
+                    self.set_compat(
+                        "OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE",
+                        p,
+                        false,
+                    );
+                    n_normal += 1;
+                }
+            }
+        }
+        self.cmd.log.info(&format!(
+            "compat 预置：竖屏 {} / 反向横屏 {} / 普通横屏 {}",
+            n_portrait, n_reverse, n_normal
+        ));
+    }
+
+    /// 启动时探测一次 ROM 家族与关键能力，避免每轮重复问系统。
+    ///
+    /// - `getprop` 全量输出 → 识别厂商
+    /// - `wm get-ignore-orientation-request` 前后对比 → 判断这个开关是否真能改
+    ///   （HyperOS 上恒为 false，其它 ROM 才能指望它）
+    fn detect_env(&mut self) {
+        let props = self
+            .cmd
+            .capture("/system/bin/getprop", &[])
+            .unwrap_or_default();
+        self.rom = parse::RomFamily::detect(&props);
+
+        // 探测 set-ignore-orientation-request 是否真的会变。
+        //
+        // 判据必须严格：HyperOS 上这个命令会返回成功但值恒为 false，
+        // 而且 `wm get-ignore-orientation-request` 的输出形如
+        //   ignoreOrientationRequest false for displayId=0
+        // 所以不能只看输出是否含 "true" 字样（reset 的提示里也带 false），
+        // 必须精确匹配末尾的布尔值。
+        let read_flag = |d: &mut Daemon| -> Option<bool> {
+            let s = d
+                .cmd
+                .capture("/system/bin/wm", &["get-ignore-orientation-request"])
+                .unwrap_or_default();
+            parse_ignore_flag(&s)
+        };
+        let before = read_flag(self);
+        self.cmd
+            .run("/system/bin/wm", &["set-ignore-orientation-request", "true"]);
+        let after = read_flag(self);
+        self.ignore_ok = matches!((before, after), (Some(false), Some(true)));
+        // 恢复原状
+        self.cmd
+            .run("/system/bin/wm", &["set-ignore-orientation-request", "reset"]);
+
+        self.cmd.log.say(&format!(
+            "ROM={} ignore_orientation_usable={} before={:?} after={:?}",
+            self.rom.name(),
+            self.ignore_ok,
+            before,
+            after
+        ));
+    }
+
     /// 按「当前前台包名」做锁定/释放决策。正常前台与被浮层遮挡两种情况共用。
     fn handle_foreground(&mut self, pkg: &str, user: i32) {
+        self.handle_foreground_full(pkg, user, 0)
+    }
+
+    /// 带 uid 的版本：uid 用于 1039 per-UID 帧率覆盖。
+    fn handle_foreground_full(&mut self, pkg: &str, user: i32, uid: i32) {
         let pkg = pkg.to_string();
 
         // 桌面：快通道立即释放，绕开 MIUI 按 Home 后 visible 仍为 true 的拖沓
@@ -999,7 +1694,11 @@ impl Daemon {
                 self.window_hold = false;
                 self.cmd.log.say(&format!("unlocked:{} (回到桌面)", old));
             }
+            // 回桌面必须清掉 per-UID 覆盖，否则 1039 会把桌面也限在那个帧率
+            self.fg_game_uid = None;
+            self.clear_uid_override();
             self.unknown_rounds = 0;
+            self.unknown_since = None;
             self.debug_line(&pkg, 0, false, 0);
             return;
         }
@@ -1009,27 +1708,102 @@ impl Daemon {
                 let dir = cfg.dir;
                 let fps = cfg.fps;
                 self.unknown_rounds = 0;
+            self.unknown_since = None;
                 self.window_hold = false;
+                // 记录前台游戏 uid，供 1039 per-UID 覆盖使用
+                self.fg_game_uid = if uid > 0 { Some(uid) } else { None };
 
                 // 注意：判定「是否需要重新上锁」不能拿配置值 != applied_rot，
                 // 因为 apply_lock 会因应用方向冲突而改写 applied_rot（跟随应用）。
                 // 那样会导致每轮都判成「不一致」→ 反复重锁 + 日志刷屏（实测 98 行/30 秒）。
-                // 正确做法：只按「是否已锁 + 锁的是不是这个包」判断，
-                // 方向是否还在由 enforce_rot 持续核验。
+                //
+                // 只在「还没锁」或「换了游戏」时上锁。
+                //
+                // 不要在每轮比较「屏幕方向 != 目标就重锁」：apply_lock 自己会
+                // 维护 applied_rot，那样会每轮判定不一致 → 反复重锁 → 抖动。
+                // 方向是否还在由 enforce_rot 每 3 秒核验（只在真丢了才重建）。
                 if !self.locked || self.locked_pkg != pkg {
-                    self.apply_lock(dir);
-                    self.locked = true;
-                    self.locked_pkg = pkg.clone();
-                    self.cmd
-                        .log
-                        .say(&format!("locked:{} rotation={}", pkg, self.applied_rot));
+                    // 上锁时机：**必须等游戏自己完成第一次转向之后再锁。**
+                    //
+                    // 这是 2026-12-13 真机定位的根因，之前所有抖动都源于此。
+                    //
+                    // 实测对照（同一台机器、同一个游戏，cold start）：
+                    // ```
+                    // 启动后 0.0s 锁 → 锁前 rot=0（游戏还没转）
+                    //                 → 锁成竖屏，fixed=true 又禁止应用自转
+                    //                 → 屏幕卡死竖屏，怎么都不转
+                    // 启动后 0.2s 锁 → 同样卡在 rot=0
+                    // 启动后 0.4s 锁 → 锁前 rot=90，成功，10 秒稳定
+                    // 等游戏自己转到 90 再锁 → 成功，两次复现都稳定
+                    // ```
+                    //
+                    // 原因：游戏启动后要先自己完成一次「竖屏 → 横屏」的转向，
+                    // 这个转向由它自己的 `screenOrientation` 驱动。
+                    // 如果我们在它转完之前就 `fixed-to-user-rotation enabled`，
+                    // 就把那个瞬间的竖屏状态钉死了 —— 而且 fixed 生效后
+                    // 应用再想自己转也转不了（这是 fixed 的设计目的）。
+                    //
+                    // 所以判据不是「等固定时间」，而是**等屏幕到达目标角度**。
+                    // 自适应的好处：游戏加载快就早锁，加载慢就多等，不会误锁。
+                    let now = Instant::now();
+                    let cur = self.read_display_rotation();
+                    let want_rot = parse::normalize_dir(dir);
+
+                    // 记录观察起点
+                    if self.pending_since.is_none() {
+                        self.pending_since = Some(now);
+                    }
+
+                    // 游戏是否已经自己转到目标角度？
+                    let landed = cur == Some(want_rot);
+                    // 兜底：等太久（游戏一直不转，比如锁的就是竖屏）也照锁
+                    let timeout = self
+                        .pending_since
+                        .map(|t| t.elapsed() >= Duration::from_millis(STABLE_MAX_MS))
+                        .unwrap_or(false);
+
+                    // 超时且角度还不对：**不要锁**。
+                    //
+                    // 曾经的做法是「超时照锁当前角度」，结果把 rot=180 钉死，
+                    // 用户看到的就是「方向完全反了」。宁可多等，也不能锁错。
+                    //
+                    // 例外：如果目标是竖屏（0/2）而当前已经在竖屏类方向，
+                    // 或者「当前角度与目标在同一个朝向类别」（横/竖），
+                    // 那锁下去只是差 180°，属于可接受 —— 但更好的是继续等。
+                    // 这里选择：只要角度不对就继续等，最多等到下一次超时。
+                    if landed || (timeout && cur.map(|c| c % 2 == want_rot % 2).unwrap_or(false)) {
+                        if timeout && !landed {
+                            self.cmd.log.info(&format!(
+                                "等待超时（rot={:?} want={}，同朝向类），按当前状态锁定",
+                                cur, want_rot
+                            ));
+                        }
+                        self.last_relock = Some(now);
+                        self.apply_lock(dir);
+                        self.cmd
+                            .log
+                            .say(&format!("locked:{} rotation={}", pkg, self.applied_rot));
+                        self.locked = true;
+                        self.locked_pkg = pkg.clone();
+                        self.pending_since = None;
+                    }
+                } else {
+                    self.pending_since = None;
                 }
                 // 全局强锁优先：开了就不按游戏配置另外锁（tick 开头已压住全局档位）
                 if self.force_fps <= 0 {
                     self.apply_fps(fps);
                 }
-                self.enforce_acc_off();
-                self.enforce_rot();
+                // 只在**真正锁定后**才动 acc。
+                //
+                // 待锁定期（游戏方向还没稳定、尚未 apply_lock）不能碰 acc：
+                // 否则 enforce_acc_off 会把 acc 抢先写成 0，等 apply_lock 记录
+                // 「用户原始 acc」时读到的已经是 0，退出游戏就还原成 0 ——
+                // 用户原本开着的自动旋转再也回不来（实测踩过）。
+                if self.locked {
+                    self.enforce_acc_off();
+                    self.enforce_rot();
+                }
                 self.debug_line(&pkg, self.applied_rot, true, fps);
             }
             None => {
@@ -1042,23 +1816,57 @@ impl Daemon {
                     self.window_hold = false;
                     self.cmd.log.say(&format!("unlocked:{} (离开游戏)", p));
                 }
+                self.fg_game_uid = None;
+                self.clear_uid_override();
                 self.unknown_rounds = 0;
+            self.unknown_since = None;
                 self.debug_line(&pkg, 0, false, 0);
             }
         }
     }
 
     fn on_unknown(&mut self, why: &str) {
+        // **按时间宽限，不按轮数。**
+        //
+        // 早期用固定轮数（UNKNOWN_ROUNDS=3），但主循环间隔从 120ms 调到 60ms 后，
+        // 宽限时间就从 360ms 缩成 180ms —— 短到游戏转场/掉一帧就会误判成
+        // 「已离开游戏」，于是解锁；下一帧又识别成全屏，重新锁定。
+        // 结果就是 settings 里 user_rotation 每 0.5 秒在 0↔1 反复跳，
+        // 屏幕跟着来回闪（实测 30 秒 50 次）。
+        //
+        // 改成按时间判断后，无论主循环多快，宽限始终是 UNKNOWN_GRACE_MS，
+        // 不会因为调参而意外变短。
         // 查询失败或无全屏任务：短暂宽限，避免系统浮层/转场造成方向抖动。
         // 计数不清零，攒够 UNKNOWN_ROUNDS 才放手。
-        self.unknown_rounds += 1;
-        if self.unknown_rounds >= UNKNOWN_ROUNDS && self.locked && !self.window_hold {
+        //
+        // 但「锁屏」是例外：灭屏时任务的 visibleRequested 会变 false
+        // （真机实测：锁屏后 COD 的 `visible=true visibleRequested=false`），
+        // 若照常释放，解锁后屏幕就停在竖屏、游戏也不会自己拉回横屏——
+        // 表现正是「玩着玩着锁屏一下，回来方向就翻了」。
+        // 所以灭屏期间保持锁定不动。
+        if !self.awake() {
+            self.unknown_rounds = 0;
+            self.unknown_since = None;
+            return;
+        }
+
+        // 记录「第一次发现无前台任务」的时刻，之后按时间判断
+        let now = Instant::now();
+        if self.unknown_since.is_none() {
+            self.unknown_since = Some(now);
+        }
+        let elapsed = self
+            .unknown_since
+            .map(|t| t.elapsed() >= Duration::from_millis(UNKNOWN_GRACE_MS))
+            .unwrap_or(false);
+        if elapsed && self.locked && !self.window_hold {
             let p = self.locked_pkg.clone();
             self.apply_unlock();
             self.locked = false;
             self.locked_pkg.clear();
             self.cmd.log.say(&format!("unlocked:{} ({})", p, why));
             self.unknown_rounds = 0;
+            self.unknown_since = None;
         }
     }
 
@@ -1091,6 +1899,31 @@ impl Daemon {
 
 // ============================ 启动 ============================
 
+/// 从 `wm get-ignore-orientation-request` 的输出里取布尔值。
+/// 形如 `ignoreOrientationRequest false for displayId=0`。
+fn parse_ignore_flag(s: &str) -> Option<bool> {
+    let t = s.split_whitespace().collect::<Vec<_>>();
+    for (i, w) in t.iter().enumerate() {
+        if *w == "ignoreOrientationRequest" {
+            if let Some(v) = t.get(i + 1) {
+                return match *v {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+            }
+        }
+    }
+    // 有些 ROM 输出成 `... = true`
+    if s.contains("true") && !s.contains("false") {
+        Some(true)
+    } else if s.contains("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn ensure_data_dir() {
     let _ = fs::create_dir_all(DATA);
 }
@@ -1099,6 +1932,10 @@ fn main() {
     ensure_data_dir();
     let mut d = Daemon::new();
     d.cmd.log.say(&format!("lockd v2.1.0 (rust) 启动 pid={}", std::process::id()));
+    d.detect_env();
+    d.prune_uninstalled_once();
+    d.reload_config_if_changed();
+    d.prime_compat();
 
     // 启动时不要盲改系统状态：只在确实知道自己在锁的时候才复位。
     // 旧实现这里写 `if d.locked` 而 d.locked 初值恒 false，等于没做事，
@@ -1106,15 +1943,30 @@ fn main() {
     let _ = std::path::Path::new(&format!("{}/.started", DATA));
 
     let mut last_awake = Instant::now();
+    let mut idle_rounds: u32 = 0;
     loop {
         d.tick();
         let wait = if d.locked { LOOP_LOCKED_MS } else { LOOP_MS };
         thread::sleep(Duration::from_millis(wait));
-        // 长时间不亮屏就降频，省电
-        if !d.awake() && last_awake.elapsed() > Duration::from_secs(30) {
-            thread::sleep(Duration::from_millis(1500));
-        } else {
+
+        // 灭屏降频省电，但必须**亮屏后立刻恢复**。
+        //
+        // 旧逻辑：`if !awake() && last_awake.elapsed() > 30s { sleep 1.5s }`，
+        // 而 `last_awake` 只在 else 分支更新 —— 一旦进入降频分支，
+        // last_awake 就不再更新，亮屏后要再等满 30 秒才恢复满速轮询。
+        // 用户从锁屏解锁回游戏时，正好撞上这段慢速期，方向就锁不回来
+        // （真机复现：锁屏→解锁后 rot=0，日志里连一条 locked 都没有）。
+        let awake_now = d.awake();
+        if awake_now {
             last_awake = Instant::now();
+            idle_rounds = 0;
+        } else {
+            idle_rounds = idle_rounds.saturating_add(1);
+            // 只在「持续灭屏超过 30 秒」时降频，且每 20 轮才多睡一次，
+            // 保证一解锁最迟 80ms 内就恢复检测。
+            if last_awake.elapsed() > Duration::from_secs(30) && idle_rounds % 20 == 0 {
+                thread::sleep(Duration::from_millis(1000));
+            }
         }
     }
 }

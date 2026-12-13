@@ -13,6 +13,13 @@ DIST="$ROOT/dist"
 say() { echo "[build] $*"; }
 die() { echo "[build][错误] $*" >&2; exit 1; }
 
+# python 解释器：Windows 下通常只有 python，没有 python3
+PY=""
+for c in python3 python py; do
+    if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
+done
+[ -n "$PY" ] || die "找不到 python（需要 python3 / python / py 之一）"
+
 [ -d "$MOD" ] || die "找不到 module 目录：$MOD"
 [ -f "$MOD/module.prop" ] || die "找不到 module/module.prop"
 
@@ -32,10 +39,10 @@ if [ -f "$MOD/webroot/index.html" ]; then
     say "webroot 版本串一致"
 fi
 
-# lockd 启动日志里的版本也要对得上
+# lockd 启动日志里的版本要对得上（二进制被 strip 过，找不到不算错）
 if [ -f "$MOD/lockd" ]; then
     if ! grep -qa "v$VER" "$MOD/lockd"; then
-        say "[警告] lockd 二进制里没找到 v$VER，可能日志版本不一致（继续）"
+        say "[提示] lockd 二进制里没有 v$VER 字符串（已 strip，正常）"
     fi
 fi
 
@@ -54,9 +61,9 @@ OUT="$DIST/$NAME"
 rm -f "$OUT"
 
 say "打包 -> $NAME"
-python3 "$ROOT/scripts/mkzip.py" "$MOD" "$OUT"
+"$PY" "$ROOT/scripts/mkzip.py" "$MOD" "$OUT"
 
 [ -f "$OUT" ] || die "打包失败，产物不存在"
-SIZE=$(wc -c < "$OUT")
+SIZE=$(wc -c < "$OUT" | tr -d ' ')
 say "完成：$OUT（$((SIZE / 1024)) KB）"
 echo "$OUT"
