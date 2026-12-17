@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -75,12 +76,6 @@ elif cmd == 'upload':
         sys.exit(1)
     rel_id = rel['id']
 
-    # 同名资产先删，避免重复
-    for a in call(API + '/releases/%s/assets' % rel_id):
-        if a['name'] == name:
-            call(API + '/releases/assets/%s' % a['id'], method='DELETE')
-            print('已删除同名旧资产 %s' % name)
-
     with open(path, 'rb') as f:
         data = f.read()
 
@@ -90,15 +85,35 @@ elif cmd == 'upload':
     else:
         ctype = 'application/zip'
 
+    # 先上传新文件再删旧同名资产：先删后传的话，上传一旦失败
+    # 旧附件也没了，用户那头就是「下载链接 404」。
+    # 同名已存在时先改成带时间戳的名字传，传成功再删旧的并改回原名。
+    same = [a for a in call(API + '/releases/%s/assets' % rel_id)
+            if a['name'] == name]
+    upload_name = ('%s.tmp%d%s' % (os.path.splitext(name)[0],
+                                   int(time.time()),
+                                   os.path.splitext(name)[1])) if same else name
+
     url = ('https://uploads.github.com/repos/%s/releases/%s/assets?name=%s'
-           % (repo, rel_id, urllib.parse.quote(name)))
+           % (repo, rel_id, urllib.parse.quote(upload_name)))
     h = dict(HDR)
     h['Content-Type'] = ctype
     req = urllib.request.Request(url, data=data, method='POST', headers=h)
     with urllib.request.urlopen(req, timeout=600) as resp:
         d = json.loads(resp.read())
+
+    if same:
+        new_id = d['id']
+        for a in same:
+            call(API + '/releases/assets/%s' % a['id'], method='DELETE')
+            print('已删除同名旧资产 %s' % name)
+        call(API + '/releases/assets/%s' % new_id, method='PATCH',
+             data=json.dumps({'name': name}).encode('utf-8'),
+             extra={'Content-Type': 'application/json'})
+        d['name'] = name
+
     print('上传完成：%s（%d KB）' % (d['name'], d['size'] // 1024))
-    print(d['browser_download_url'])
+    print(d['browser_download_url'].replace(upload_name, name))
 
 else:
     sys.stderr.write('未知命令 %s\n' % cmd)

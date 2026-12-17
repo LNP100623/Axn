@@ -14,6 +14,7 @@ import zipfile
 EXEC = {
     "customize.sh",
     "service.sh",
+    "watch.sh",
     "uninstall.sh",
     "lockd",
     "META-INF/com/google/android/update-binary",

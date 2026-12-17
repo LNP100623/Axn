@@ -23,6 +23,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.Hyper.Axn.AppState
 import com.Hyper.Axn.Paths
+import top.yukonga.miuix.kmp.basic.SnackbarHost
+import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.glass.GlassNavigationBar
@@ -46,6 +48,15 @@ fun AppRoot(app: AppState) {
     // 应用页需要用设备已装应用填列表，首次切过去时拉一次
     LaunchedEffect(tab) {
         if (tab == Tab.Apps) app.loadApps()
+    }
+
+    // 操作结果反馈：AppState.message 是一次性的，播完就清，
+    // 否则同一句提示在下次重组时还会再弹一次。
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(app.message) {
+        val m = app.message ?: return@LaunchedEffect
+        snackbar.showSnackbar(m)
+        app.clearMessage()
     }
 
     // 返回键 / 侧边滑动：先退子页面，再回主页，只有主页才真的退出。
@@ -99,6 +110,19 @@ fun AppRoot(app: AppState) {
                 }
             }
         }
+
+        // 提示条浮在导航栏上方，避开手势条
+        SnackbarHost(
+            hostState = snackbar,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 88.dp)
+                .windowInsetsPadding(
+                    WindowInsets.navigationBars.union(WindowInsets.captionBar)
+                        .only(WindowInsetsSides.Bottom)
+                ),
+        )
 
         val items = listOf(
             GlassNavigationItem(NavIcons.Home, Tab.Home.label, Tab.Home.label),

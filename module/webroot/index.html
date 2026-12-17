@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hyper Axn 游戏方向满帧锁定 v1.4.0</title>
+<title>Hyper Axn 游戏方向满帧锁定 v1.6.0</title>
 <style>
   :root { color-scheme: light dark; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -50,7 +50,7 @@
 <body>
   <div class="hero">
     <h1>Hyper Axn · 游戏方向满帧锁定</h1>
-    <div class="ver">v1.4.0 · 四种方向 + 强锁帧率</div>
+    <div class="ver">v1.6.0 · 四种方向 + 强锁帧率</div>
   </div>
 
   <div class="card">
@@ -98,14 +98,19 @@
         setManagerBtn('请从 KernelSU WebUI 打开');
         return;
       }
-      const out = String(await ksu.exec('pm list packages 2>/dev/null | grep -c com.Hyper.Axn') ?? '');
-      const installed = parseInt(out.trim(), 10) > 0;
+      // 必须整行精确匹配：grep 子串会把 com.Hyper.Axn.debug 当成正式版
+      const out = String(await ksu.exec('pm list packages 2>/dev/null | grep -qx "package:com.Hyper.Axn" && echo yes') ?? '');
+      const installed = out.trim() === 'yes';
       if (!installed) {
         setManagerBtn('未安装，点击下载');
         openUrl('https://github.com/LNP100623/Axn/releases');
         return;
       }
-      await ksu.exec('am start -n com.Hyper.Axn/com.Hyper.Axn.MainActivity');
+      const started = String(await ksu.exec('am start -n com.Hyper.Axn/com.Hyper.Axn.MainActivity 2>&1') ?? '');
+      // am 启动失败不一定改退出码，只能看输出里的错误
+      if (/Error|Exception/i.test(started)) {
+        setManagerBtn('启动失败，点击重试');
+      }
     }
 
     function setManagerBtn(text) {

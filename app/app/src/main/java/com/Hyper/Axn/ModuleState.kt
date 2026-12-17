@@ -118,23 +118,6 @@ data class ModuleState(
             )
         }
 
-        private fun parseGames(text: String): List<GameConfig> =
-            text.lineSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .mapNotNull { line ->
-                    val body = line.substringBefore('#').trim()
-                    val f = body.split(Regex("\\s+"))
-                    if (f.size < 2) return@mapNotNull null
-                    val dir = f[1].toIntOrNull() ?: return@mapNotNull null
-                    if (dir != 1 && dir != 3) return@mapNotNull null
-                    GameConfig(
-                        pkg = f[0],
-                        direction = dir,
-                        fps = f.getOrNull(2)?.toIntOrNull() ?: 0,
-                        userId = f.getOrNull(3)?.toIntOrNull() ?: -1,
-                    )
-                }
-                .toList()
+        private fun parseGames(text: String): List<GameConfig> = GameConf.parseRows(text)
     }
 }

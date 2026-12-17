@@ -27,9 +27,12 @@ TOKEN = os.environ.get("GH_TOKEN", "").strip()
 BRANCH = os.environ.get("AXN_BRANCH", "main")
 
 # 同步白名单（相对仓库根）
-SYNC = ["module", "lockd-rs/src", "lockd-rs/tests", "scripts",
-        "README.md", "CHANGELOG.md", "update.json", "LICENSE",
-        "lockd-rs/Cargo.toml"]
+# 必须涵盖仓库里所有需要保留的路径：配合 base_tree 做增量提交，
+# 白名单漏掉的目录不会被当作「未变更」而保留，只有在切回全量模式时才会出事，
+# 但保留在名单里能避免发布时漏掉对 app/ 的改动。
+SYNC = ["module", "lockd-rs/src", "lockd-rs/tests", "scripts", "app",
+        "_notes", "README.md", "CHANGELOG.md", "update.json", "LICENSE",
+        "lockd-rs/Cargo.toml", "lockd-rs/Cargo.lock", ".gitignore"]
 SKIP_EXT = {".orig", ".bak", ".log"}
 SKIP_DIR = {"target", ".gradle", "build", "dist", "__pycache__"}
 
@@ -121,13 +124,32 @@ def main():
                         "type": "blob", "sha": blob["sha"]})
     print(f"[gh] blob 上传完成 {len(entries)} 个")
 
-    # 3. 建 tree（不带 base，做全量快照）
+    # 3. 建 tree
+    # 必须带 base_tree：不带就是全量快照，SYNC 白名单以外的文件（app/、_notes/
+    # .gitignore、Cargo.lock）会被当成删除，一次推送就能把整个管理端从仓库里抹掉。
     st, tree = req("POST", f"/repos/{REPO}/git/trees",
-                   {"tree": entries})
+                   {"base_tree": base_tree, "tree": entries})
     if st not in (200, 201):
         print(f"[gh][失败] tree: {tree}", file=sys.stderr)
         return 1
     print(f"[gh] tree={tree['sha'][:8]}")
+
+    # 3.5 提交前核对将消失的文件：增量树不应删掉任何东西
+    st, cur = req("GET", f"/repos/{REPO}/git/trees/{base_tree}?recursive=1")
+    if st == 200 and cur and "tree" in cur:
+        st, new = req("GET", f"/repos/{REPO}/git/trees/{tree['sha']}?recursive=1")
+        if st == 200 and new and "tree" in new:
+            before = {e["path"] for e in cur["tree"] if e["type"] == "blob"}
+            after = {e["path"] for e in new["tree"] if e["type"] == "blob"}
+            gone = sorted(before - after)
+            if gone:
+                print(f"[gh][中止] 本次提交会删除 {len(gone)} 个文件：", file=sys.stderr)
+                for p in gone[:20]:
+                    print(f"    - {p}", file=sys.stderr)
+                if len(gone) > 20:
+                    print(f"    ... 共 {len(gone)} 个", file=sys.stderr)
+                return 1
+            print(f"[gh] 删除量核对通过（{len(before)} -> {len(after)}）")
 
     # 4. 建 commit
     ver = "dev"

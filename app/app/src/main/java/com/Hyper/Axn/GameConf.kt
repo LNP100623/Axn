@@ -55,14 +55,19 @@ object GameConf {
     private const val HEADER =
         "# 包名 方向(0=竖屏 1=横屏 2=反向竖屏 3=反向横屏) 档位(0=全局默认) userId(-1=所有用户)"
 
-    fun load(): List<GameConfig> {
-        val text = Shell.readText(Paths.GAMES_CONF) ?: return emptyList()
-        return text.lineSequence()
+    fun load(): List<GameConfig> =
+        Shell.readText(Paths.GAMES_CONF)?.let { parseRows(it) } ?: emptyList()
+
+    /**
+     * 全文解析。ModuleState 的状态快照也走这里，
+     * 避免两条读取路径对四种方向的合法性各有一套标准。
+     */
+    fun parseRows(text: String): List<GameConfig> =
+        text.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
             .mapNotNull { parseLine(it) }
             .toList()
-    }
 
     private fun parseLine(raw: String): GameConfig? {
         val body = raw.substringBefore('#').trim()

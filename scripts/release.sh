@@ -68,7 +68,11 @@ fi
 
 # ---------- 5. tag ----------
 if git rev-parse "$TAG" >/dev/null 2>&1; then
-    say "tag $TAG 已存在"
+    # tag 已存在时必须确认它指向当前提交：否则重发会让标签与产物对不上
+    TAG_SHA=$(git rev-list -n1 "$TAG")
+    HEAD_SHA=$(git rev-parse HEAD)
+    [ "$TAG_SHA" = "$HEAD_SHA" ] || die "tag $TAG 已存在且指向 $TAG_SHA，不是当前 HEAD $HEAD_SHA；请改版本号或先删旧 tag"
+    say "tag $TAG 已存在且指向当前提交"
 else
     git tag -a "$TAG" -m "Hyper Axn $TAG" || die "打 tag 失败"
     say "已创建 tag $TAG"

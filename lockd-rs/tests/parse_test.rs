@@ -57,38 +57,54 @@ fn 桌面包名识别() {
 }
 
 #[test]
-fn 方向映射语义() {
-    // 配置 1 = 充电口朝左 → ROTATION_270
-    assert_eq!(parse::dir_to_rotation(1, None), 3);
-    // 配置 3 = 充电口朝右 → ROTATION_90
-    assert_eq!(parse::dir_to_rotation(3, None), 1);
-    // 真持握是 SEASCAPE(270) 时锁 3
-    assert_eq!(parse::dir_to_rotation(3, Some(3)), 3);
-    // 真持握是 LANDSCAPE(90) 时锁 1
-    assert_eq!(parse::dir_to_rotation(1, Some(1)), 1);
-    // 竖屏方向(0/2) 不作为横屏依据，回落到配置
-    assert_eq!(parse::dir_to_rotation(3, Some(0)), 1);
-    assert_eq!(parse::dir_to_rotation(1, Some(2)), 3);
+fn 四方向按配置生效() {
+    // 应用未声明方向时完全按配置：0 竖屏 / 1 横屏 / 2 反向竖屏 / 3 反向横屏
+    for dir in 0..=3 {
+        assert_eq!(
+            parse::decide_rotation(dir, parse::AppOrientation::Unspecified),
+            (dir, false),
+            "配置 {} 应原样生效",
+            dir
+        );
+    }
 }
 
 #[test]
-fn 无效持握不采信() {
-    // HyperOS 实测 mProposedRotation 常态 -1，绝不能当成「非 3 → 锁 1」
-    // 否则配置锁 270 的用户会被强行锁成 90，表现为上下颠倒
-    assert_eq!(parse::dir_to_rotation(1, Some(-1)), 3, "-1 不可采信，应走配置值 3");
-    assert_eq!(parse::dir_to_rotation(3, Some(-1)), 1, "-1 不可采信，应走配置值 1");
-    assert_eq!(parse::dir_to_rotation(1, Some(9)), 3, "越界值不可采信");
+fn 越界方向会钳到横屏() {
+    // 与 Kotlin 侧 GameConfig.isValid 保持一致
+    assert_eq!(parse::normalize_dir(-1), 1);
+    assert_eq!(parse::normalize_dir(4), 1);
+    assert!(parse::is_valid_dir(0));
+    assert!(parse::is_valid_dir(3));
+    assert!(!parse::is_valid_dir(4));
 }
 
 #[test]
-fn device_orient_映射() {
-    // 小米 device_orient(27)：0 竖、1 横、2 倒竖、3 反横，4 及以上未知
-    assert_eq!(parse::device_orient_to_rotation(0), Some(0));
-    assert_eq!(parse::device_orient_to_rotation(1), Some(1));
-    assert_eq!(parse::device_orient_to_rotation(2), Some(2));
-    assert_eq!(parse::device_orient_to_rotation(3), Some(3));
-    assert_eq!(parse::device_orient_to_rotation(4), None);
-    assert_eq!(parse::device_orient_to_rotation(255), None);
+fn 应用横屏声明不压过配置() {
+    // 应用自己要 90 或 270，配置仍是最终依据；冲突时置 conflict 供调用方记日志
+    assert_eq!(
+        parse::decide_rotation(1, parse::AppOrientation::Landscape),
+        (1, false),
+        "配置横屏与应用声明一致，不算冲突"
+    );
+    assert_eq!(
+        parse::decide_rotation(3, parse::AppOrientation::Landscape),
+        (3, true),
+        "配置 3 会让 compat 翻转，标记为冲突"
+    );
+    assert_eq!(
+        parse::decide_rotation(0, parse::AppOrientation::Landscape),
+        (0, true),
+        "配置竖屏优先于应用横屏声明"
+    );
+    assert_eq!(
+        parse::decide_rotation(3, parse::AppOrientation::Seascape),
+        (3, false)
+    );
+    assert_eq!(
+        parse::decide_rotation(1, parse::AppOrientation::Seascape),
+        (1, true)
+    );
 }
 
 #[test]

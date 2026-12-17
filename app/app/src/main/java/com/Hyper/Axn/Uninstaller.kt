@@ -31,7 +31,12 @@ object Uninstaller {
             append("rm -rf \$MOD 2>/dev/null; ")
             append("echo __DONE__")
         }
-        return Shell.exec(script)?.contains("__DONE__") == true
+        // 退出码和输出都要看：su 未授权时脚本根本没跑，也可能因为
+        // redirectErrorStream 拿到东西，光看标记会把失败当成功。
+        val r = Shell.execResult(script) ?: return false
+        if (!r.ok || !r.out.contains("__DONE__")) return false
+        // rm -rf 删不掉也不报错，必须确认模块目录真的没了才继续卸载管理端
+        return Shell.execResult("test ! -d ${Paths.MODULE_DIR}")?.ok == true
     }
 
     /**

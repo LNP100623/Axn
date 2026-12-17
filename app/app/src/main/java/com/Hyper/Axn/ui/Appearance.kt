@@ -73,12 +73,20 @@ object AppearanceStore {
     /**
      * 把选中的图片复制进应用私有目录并返回新 URI。
      * 直接持有外部 content:// URI 会在重启或权限回收后失效。
+     *
+     * 文件名带时间戳：写死同一个文件名时，连续选两张图返回的 URI 完全相同，
+     * `remember(uri)` 认不出变化，界面就一直显示第一张。
+     * 旧图顺手删掉，不然每换一次背景就多留一份。
      */
     fun importBgImage(ctx: Context, src: Uri): String? = runCatching {
-        val dst = java.io.File(ctx.filesDir, "bg_image")
+        val dir = ctx.filesDir
+        val dst = java.io.File(dir, "bg_${System.currentTimeMillis()}.img")
         ctx.contentResolver.openInputStream(src)?.use { input ->
             dst.outputStream().use { output -> input.copyTo(output) }
         }
+        // 清理旧背景（保留刚写的这个），顺带带走早期固定名 bg_image
+        dir.listFiles { f -> f.name.startsWith("bg_") && f.name != dst.name }
+            ?.forEach { it.delete() }
         Uri.fromFile(dst).toString()
     }.getOrNull()
 }

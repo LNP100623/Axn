@@ -10,6 +10,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -17,6 +19,9 @@ import kotlinx.coroutines.withContext
  */
 class AppState(private val ctx: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** 串行化 games.conf 的读-改-写，避免快速连续操作互相覆盖 */
+    private val gamesLock = Mutex()
 
     var state by mutableStateOf(ModuleState())
         private set
@@ -137,17 +142,25 @@ class AppState(private val ctx: Context) {
         }
     }
 
-    fun saveGames(list: List<GameConfig>) {
+    /**
+     * 串行地对配置做一次读-改-写。
+     *
+     * 不能拿 `state.games` 当基准：快速连续添加 A、B 时，两次都基于同一份
+     * 旧快照，后写的那次会把前一次盖掉（列表里只剩 B）。
+     * 这里在 IO 线程里重新读文件、算完就写，并用一个锁把整段串起来。
+     */
+    private fun mutateGames(tag: String, block: (List<GameConfig>) -> List<GameConfig>?) {
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { GameConf.save(list) }
-            if (ok) {
-                // 方向配置变化后必须重启 lockd：compat 反横屏只在启动时预置，
-                // 不重启的话改了方向要等下次开机才生效（真机踩过）。
-                withContext(Dispatchers.IO) { Shell.restartLockd() }
-                message = "已保存，守护进程已重启生效"
-            } else {
-                message = "保存失败"
+            val ok = withContext(Dispatchers.IO) {
+                gamesLock.withLock {
+                    val current = GameConf.load()
+                    val next = block(current) ?: return@withLock true
+                    if (!GameConf.save(next)) return@withLock false
+                    Shell.restartLockd()
+                    true
+                }
             }
+            message = if (ok) "已保存，守护进程已重启生效" else "保存失败：$tag"
             refresh()
         }
     }
@@ -164,11 +177,10 @@ class AppState(private val ctx: Context) {
     }
 
     /** 添加应用，方向默认充电口朝右（与模块预设一致），档位跟随全局 */
-    fun addGame(pkg: String, userId: Int) {
-        val current = state.games
+    fun addGame(pkg: String, userId: Int) = mutateGames("添加 $pkg") { current ->
         // 已有该实例的专属配置、或被「全部用户」的通配覆盖，就不再重复写一行
-        if (configFor(current, pkg, userId) != null) return
-        saveGames(current + GameConfig(pkg = pkg, direction = 3, fps = 0, userId = userId))
+        if (configFor(current, pkg, userId) != null) null
+        else current + GameConfig(pkg = pkg, direction = 3, fps = 0, userId = userId)
     }
 
     /**
@@ -178,32 +190,34 @@ class AppState(private val ctx: Context) {
      * 一起删掉。正确做法是把通配展开成其余已装实例的逐条配置，只把这一个摘出去。
      */
     fun removeGame(pkg: String, userId: Int) {
-        val current = state.games
-        val own = current.filter { it.pkg == pkg && it.userId == userId }
-        if (own.isNotEmpty()) {
-            saveGames(current - own.toSet())
-            return
-        }
-        val wildcard = current.firstOrNull { it.pkg == pkg && it.userId < 0 } ?: return
+        // 已装用户列表必须在主线程读：apps 是 Compose 状态，
+        // 在 IO 线程读会破坏快照约束。
         val others = installedUsersOf(pkg).filter { it != userId }
-        saveGames(current - wildcard + others.map { wildcard.copy(userId = it) })
+        mutateGames("移除 $pkg") { current ->
+            val own = current.filter { it.pkg == pkg && it.userId == userId }
+            if (own.isNotEmpty()) {
+                current - own.toSet()
+            } else {
+                val wildcard = current.firstOrNull { it.pkg == pkg && it.userId < 0 }
+                if (wildcard == null) null
+                else current - wildcard + others.map { wildcard.copy(userId = it) }
+            }
+        }
     }
 
     /** 改某个实例的屏幕方向；只被通配覆盖时，为这个实例单独建一条 */
-    fun setGameDirection(pkg: String, userId: Int, direction: Int) {
-        if (state.games.any { it.pkg == pkg && it.userId == userId }) {
-            saveGames(
-                state.games.map {
+    fun setGameDirection(pkg: String, userId: Int, direction: Int) =
+        mutateGames("改方向 $pkg") { current ->
+            if (current.any { it.pkg == pkg && it.userId == userId }) {
+                current.map {
                     if (it.pkg == pkg && it.userId == userId) it.copy(direction = direction) else it
                 }
-            )
-            return
+            } else {
+                configFor(current, pkg, userId)?.let {
+                    current + it.copy(userId = userId, direction = direction)
+                }
+            }
         }
-        val wildcard = configFor(state.games, pkg, userId) ?: return
-        saveGames(
-            state.games + wildcard.copy(userId = userId, direction = direction)
-        )
-    }
 
     /** 某应用已安装的全部用户（含主空间），用于展开通配配置 */
     private fun installedUsersOf(pkg: String): List<Int> =

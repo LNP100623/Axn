@@ -373,7 +373,7 @@ private fun GameRow(game: GameConfig) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(2.dp))
-                val dirText = if (game.direction == 1) "充电口朝左" else "充电口朝右"
+                val dirText = GameConfig.directionName(game.direction)
                 val fpsText = if (game.fps > 0) "${game.fps}Hz" else "跟随全局"
                 val userText = when {
                     game.userId == 0 -> "主空间"
