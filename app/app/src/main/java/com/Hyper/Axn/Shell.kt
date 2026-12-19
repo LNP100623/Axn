@@ -53,7 +53,7 @@ object Shell {
      */
     fun writeText(path: String, content: String): Boolean {
         val bytes = content.toByteArray(Charsets.UTF_8)
-        val tmp = "$path.tmp$$"
+        val tmp = "$path.tmp.${android.os.Process.myPid()}.${System.nanoTime()}"
         // 每块 24KB，Base64 后约 32KB，离内核限制有足够余量
         val chunk = 24 * 1024
         var first = true

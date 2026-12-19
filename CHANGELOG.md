@@ -4,6 +4,24 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.6.1（2026-12-19）
+
+#### 修复与完善（模块 v1.6.1 / 管理 App v1.6.1）
+
+- **`watch.sh`**：检测 `$MODDIR/disable`、`$MODDIR/remove` 与 `lockd` 是否存在，模块被禁用或移除时自动退出并清理 PID 文件；为 `watchdog.log` 增加 512KB 自动截断保护；保留对 `.lock_enabled` 的独立性，确保关闭方向锁时全局强锁帧率仍可工作。
+- **`uninstall.sh`**：补充清理 `compat_owned.conf` 中记录的 `am compat` 覆盖项（仍不写 `wm user-rotation lock 0`、使用 `pidof lockd` + `kill -9`）。
+- **`lockd-rs/src/main.rs`**：
+  - `main_display_dump()` 在无 `Display: mDisplayId=` 段头时回退到全文、空输出返回 `None`。
+  - `enforce_rot()` 在 `main_display_dump()` 返回 `None` 时直接跳过本轮，避免拿空串误判 `broken=true` 触发高频 `wm` 重建。
+  - `cleanup_stale_lock()` 尊重 `.keep_orient_lock` 开关，不再在启动阶段强行打开用户原本关闭的自动旋转。
+  - 启动日志版本与模块统一为 `lockd v1.6.1 (rust)`，并已使用 `aarch64-unknown-linux-musl` 静态链接重新编译。
+- **管理 App（`v1.6.1` / `versionCode = 10`）**：
+  - 随本版一并打包发布（补齐 `v1.6.0` 未随 Release 上传 APK 的遗漏，包含 `AppState.kt` 并发互斥、`ModuleState.kt` 四方向解析、`Shell.kt` 分块原子写入、`Uninstaller.kt` 退出码校验、`Appearance.kt` 背景图 URI 时间戳刷新、`AppRoot.kt` Snackbar 提示等全部改动）。
+  - 修复 `Shell.kt` 中 `writeText()` 临时文件名写死字面量 `$$` 的问题，改为带 PID 与纳秒时间戳的唯一文件名。
+  - 修复 `AppRoot.kt` 中 `v1.6.0` 引入的编译报错：`miuix 0.9.5-rc03` 的 `SnackbarHost` 参数名为 `state` 而非 `hostState`。
+  - `app/gradle.properties` 移除容器专用的 `/opt/tools/aapt2` 覆盖，原生 Windows / Linux 可直接构建。
+- **换行符修复**：将 `module/service.sh`、`module/watch.sh`、`module/uninstall.sh`、`module/module.prop` 统一转为纯 LF，避免 Windows 打包后 Android `/system/bin/sh` 报 `\r` 错误。
+
 ## v1.6.0（2026-12-17）
 
 #### 修复「打开游戏一直是竖屏，点两次重启守护才转横屏」

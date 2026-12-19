@@ -29,6 +29,15 @@ settings put system accelerometer_rotation 1 2>/dev/null
 # 清理持久化的 am compat 方向覆盖，避免卸载后跨重启残留。
 # 用 disable 而不是 reset：`am compat` 只提供 enable/disable/reset-all，
 # 没有按「项 + 包名」重置的 reset 子命令，写了也是静默失败。
+OWNED_COMPAT=/data/adb/rotate_lock_right/compat_owned.conf
+if [ -f "$OWNED_COMPAT" ]; then
+    while IFS= read -r line; do
+        name=$(printf '%s\n' "$line" | awk '{print $1}')
+        pkg=$(printf '%s\n' "$line" | awk '{print $2}')
+        [ -z "$name" ] || [ -z "$pkg" ] && continue
+        am compat disable "$name" "$pkg" >/dev/null 2>&1
+    done < "$OWNED_COMPAT"
+fi
 GAMES_CONF=/data/adb/rotate_lock_right/games.conf
 if [ -f "$GAMES_CONF" ]; then
     while IFS= read -r line; do

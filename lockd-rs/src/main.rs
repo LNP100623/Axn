@@ -700,12 +700,17 @@ impl Daemon {
     /// 锁 270 而副屏停 0 时，enforce_rot 会误判「方向没生效」反复重建。
     fn main_display_dump(&mut self) -> Option<String> {
         let dump = self.cmd.capture("/system/bin/dumpsys", &["window", "displays"])?;
+        if dump.trim().is_empty() {
+            return None;
+        }
         let mut out = String::new();
         let mut in_main = false;
+        let mut saw_header = false;
         for line in dump.lines() {
             let t = line.trim_start();
             // 段头：`Display: mDisplayId=N (organized)`
             if let Some(rest) = t.strip_prefix("Display: mDisplayId=") {
+                saw_header = true;
                 let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                 in_main = id == "0";
                 continue;
@@ -714,6 +719,10 @@ impl Daemon {
                 out.push_str(line);
                 out.push('\n');
             }
+        }
+        if !saw_header {
+            // 某些系统版本的 dumpsys 没有该段头：回退到全文，避免返回空引发误判
+            return Some(dump);
         }
         if out.is_empty() {
             None
@@ -1121,7 +1130,12 @@ impl Daemon {
         self.last_rot_check = Some(Instant::now());
 
         let want = self.applied_rot;
-        let dump = self.main_display_dump().unwrap_or_default();
+        // dumpsys 失败或返回空时直接跳过本轮：不要拿空串去判定 fixed/mode，
+        // 否则会把正常锁定误判成结构损坏，引发高频重建和桌面闪动。
+        let dump = match self.main_display_dump() {
+            Some(d) => d,
+            None => return,
+        };
 
         // 三个判据**全部从同一次 dump 读**。
         // 分开多次 dumpsys 读会在抖动时拿到不同瞬间的值，误判成「方向不对」。
@@ -1308,11 +1322,15 @@ impl Daemon {
             .run("/system/bin/wm", &["fixed-to-user-rotation", "default"]);
         self.cmd
             .run("/system/bin/wm", &["set-ignore-orientation-request", "reset"]);
-        // 自动旋转还回去：上次锁定期间被写成 0 了
-        self.cmd.run(
-            "/system/bin/settings",
-            &["put", "system", "accelerometer_rotation", "1"],
-        );
+        // 自动旋转还回去：尊重「退出后保持方向锁定」开关，避免开机/重启守护
+        // 把用户原本关闭的自动旋转强行打开。
+        let keep = std::path::Path::new(KEEP_LOCK_AFTER_EXIT).exists();
+        if !keep {
+            self.cmd.run(
+                "/system/bin/settings",
+                &["put", "system", "accelerometer_rotation", "1"],
+            );
+        }
         let _ = fs::remove_file(LOCK_STALE);
         self.cmd.log.say(&format!(
             "清理遗留的方向锁（标记={} fixed={} 上次方向={}）",
@@ -2226,7 +2244,7 @@ fn main() {
         None => return,
     };
     let mut d = Daemon::new();
-    d.cmd.log.say(&format!("lockd v2.1.0 (rust) 启动 pid={}", std::process::id()));
+    d.cmd.log.say(&format!("lockd v1.6.1 (rust) 启动 pid={}", std::process::id()));
     d.detect_env();
     d.cleanup_stale_lock();
     d.prune_uninstalled_once();

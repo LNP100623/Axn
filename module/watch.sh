@@ -10,7 +10,16 @@ MODDIR=${0%/*}
 LOG="$MODDIR/watchdog.log"
 PIDFILE="$MODDIR/watchdog.pid"
 
-say() { echo "$(date '+%F %T') $*" >>"$LOG"; }
+say() {
+    # 超过 512KB 自动截断，避免长期运行把空间占满
+    if [ -f "$LOG" ]; then
+        SZ=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+        if [ "$SZ" -gt 524288 ] 2>/dev/null; then
+            tail -n 200 "$LOG" >"$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+        fi
+    fi
+    echo "$(date '+%F %T') $*" >>"$LOG"
+}
 
 say "看门狗启动 pid=$$"
 
@@ -28,8 +37,15 @@ echo "$$" >"$PIDFILE"
 [ -x "$MODDIR/lockd" ] || { say "lockd 不存在，退出"; exit 0; }
 
 while :; do
+    # 模块被禁用、标记卸载或核心二进制被移除时立即退出，避免空转拉起
+    if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ ! -x "$MODDIR/lockd" ]; then
+        say "模块已禁用/卸载，看门狗退出"
+        rm -f "$PIDFILE"
+        exit 0
+    fi
+
     if pgrep -x lockd >/dev/null 2>&1; then
-        # 活着就睡一会儿；灭屏降频到 2 秒，亮屏仍保持 1 秒的响应粒度
+        # 活着就睡一会儿；保持 2 秒的低开销巡检
         sleep 2
         continue
     fi

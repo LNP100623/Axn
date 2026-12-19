@@ -113,7 +113,7 @@ fun AppRoot(app: AppState) {
 
         // 提示条浮在导航栏上方，避开手势条
         SnackbarHost(
-            hostState = snackbar,
+            state = snackbar,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 16.dp)

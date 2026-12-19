@@ -15,8 +15,8 @@ android {
         applicationId = "com.Hyper.Axn"
         minSdk = 28
         targetSdk = 37
-        versionCode = 9
-        versionName = "1.4.0"
+        versionCode = 10
+        versionName = "1.6.1"
         resourceConfigurations += listOf("zh", "en")
     }
 
