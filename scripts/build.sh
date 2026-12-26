@@ -30,14 +30,12 @@ CODE=$(sed -n 's/^versionCode=//p' "$MOD/module.prop" | head -1)
 [ -n "$CODE" ] || die "module.prop 里没有 versionCode"
 say "版本：v$VER (code=$CODE)"
 
-# ---------- 校验版本一致性 ----------
-# webroot 页面上的版本串必须与 module.prop 一致，否则装完页面显示错版本
-if [ -f "$MOD/webroot/index.html" ]; then
-    if ! grep -q "v$VER" "$MOD/webroot/index.html"; then
-        die "webroot/index.html 里找不到 v$VER，版本号不同步"
-    fi
-    say "webroot 版本串一致"
-fi
+# ---------- 校验内置管理 App ----------
+# 管理 App 随模块一起打包（module/manager.apk），缺失或大小异常直接拒绝打包
+[ -f "$MOD/manager.apk" ] || die "缺少内置管理 App：module/manager.apk"
+APK_SIZE=$(wc -c < "$MOD/manager.apk" | tr -d ' ')
+[ "$APK_SIZE" -gt 1000000 ] || die "module/manager.apk 大小异常（$APK_SIZE 字节）"
+say "内置管理 App：manager.apk（$APK_SIZE 字节）"
 
 # lockd 启动日志里的版本要对得上（二进制被 strip 过，找不到不算错）
 if [ -f "$MOD/lockd" ]; then
@@ -47,12 +45,12 @@ if [ -f "$MOD/lockd" ]; then
 fi
 
 # ---------- 检查必需文件 ----------
-for f in customize.sh service.sh uninstall.sh lockd META-INF/com/google/android/update-binary; do
+for f in customize.sh action.sh service.sh uninstall.sh lockd manager.apk META-INF/com/google/android/update-binary; do
     [ -f "$MOD/$f" ] || die "缺少必需文件：module/$f"
 done
 [ -x "$MOD/lockd" ] || { say "给 lockd 加执行位"; chmod 755 "$MOD/lockd"; }
 chmod 755 "$MOD/META-INF/com/google/android/update-binary" 2>/dev/null || true
-chmod 755 "$MOD/customize.sh" "$MOD/service.sh" "$MOD/uninstall.sh" 2>/dev/null || true
+chmod 755 "$MOD/customize.sh" "$MOD/action.sh" "$MOD/service.sh" "$MOD/uninstall.sh" 2>/dev/null || true
 
 # ---------- 组装 zip ----------
 NAME="HyperAxn_v$VER.zip"

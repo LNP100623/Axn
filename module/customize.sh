@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # Hyper Axn 游戏方向满帧锁定 安装脚本
 MODPATH="${MODPATH:-${0%/*}}"
+export PATH="$PATH:/system/bin:/system/xbin"
 
 ui_print " "
 ui_print "=============================="
@@ -15,6 +16,7 @@ mkdir -p "$DATA_DIR"
 chmod 755 "$DATA_DIR"
 
 chmod 755 "$MODPATH/lockd" 2>/dev/null
+chmod 755 "$MODPATH/action.sh" 2>/dev/null
 
 if [ ! -f "$DATA_DIR/.lock_enabled" ]; then
     touch "$DATA_DIR/.lock_enabled" 2>/dev/null
@@ -51,13 +53,27 @@ fi
 # 存在 .keep_orient_lock 即开启：lockd 退出游戏时把 accelerometer_rotation 置 0。
 # 不创建即默认关闭，用户按需在执行目录内 touch 该文件开启。
 
-# ===== 管理 App 不再随模块打包 =====
-# App 与模块版本号各自独立，从 GitHub Releases 单独下载安装：
-#   https://github.com/LNP100623/Axn/releases
-rm -f "$DATA_DIR/.webui_install" 2>/dev/null
+# ===== 内置管理 App：刷入时自动安装 =====
+# 管理 App 的 APK 直接打包在模块里（manager.apk），不再需要单独下载安装。
+# 桌面图标打开的就是管理 App 原界面；KernelSU 模块页的「执行」按钮
+# （action.sh）在 App 丢失或版本不一致时也会自动补装并打开。
+APK="$MODPATH/manager.apk"
+if [ -f "$APK" ]; then
+    ui_print "  正在安装内置管理 App …"
+    PM_OUT=$(pm install -r "$APK" 2>&1)
+    case "$PM_OUT" in
+        *Success*)
+            ui_print "  管理 App 安装完成"
+            md5sum "$APK" 2>/dev/null | awk '{print $1}' > "$DATA_DIR/.manager_apk.md5" 2>/dev/null
+            ;;
+        *)
+            ui_print "  管理 App 安装失败：$PM_OUT"
+            ui_print "  重启后可在模块页点「执行」重试"
+            ;;
+    esac
+else
+    ui_print "  [警告] 模块内缺少 manager.apk"
+fi
 
-ui_print " "
-ui_print "  管理 App 需单独安装（与本模块版本独立）"
-ui_print "  下载：github.com/LNP100623/Axn/releases"
 ui_print " "
 ui_print "  安装完成，重启后生效"

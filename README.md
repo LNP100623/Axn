@@ -30,7 +30,7 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 - **多用户支持**：同一游戏的不同分身（应用分身）可各自独立配置
 - **手动锁定**：写 `manual_lock` 可对所有应用恒锁指定方向
 - **常驻守护**：由 `lockd` 后台进程实现（Rust 编写、静态编译），不修改 boot 分区
-- **配套 App**：图形化管理界面，从 Releases 单独下载安装（与模块版本独立）
+- **内置管理 App**：图形化管理界面随模块打包（`manager.apk`），刷入时自动安装；桌面图标或 KernelSU 模块页的「执行」按钮打开的就是同一个 App 界面，无需单独下载
 - **任务栈判定**：锚定主屏最前台全屏任务，下拉状态栏 / 切小窗不会导致屏幕乱转
 - **退出后锁定开关**（可选）：开启后退出游戏自动打开控制中心「方向锁定」，手机不会随手一晃就转屏
 
@@ -56,7 +56,7 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 2. 在 KernelSU 或 Magisk 管理器中「从本地安装」选择该 zip
 3. 刷入后重启生效
 
-模块刷入后方向锁定即可工作。**管理 App 需单独下载**：在同一个 Release 页面下载 `HyperAxn_Manager_v*.apk` 安装（与模块版本号各自独立）。
+模块刷入后方向锁定即可工作；管理 App 已内置在模块 zip 里，刷入时自动安装，**不再需要单独下载 APK**。之后在 KernelSU 模块页点「执行」（或桌面图标）即可打开管理 App，打开的界面与直接打开 App 完全一致。
 
 ### 方式二：命令行
 
@@ -78,13 +78,13 @@ su -c "sh /path/to/install.sh /path/to/HyperAxn_v1.0.3.zip"
 ```
 module/                  # 模块打包内容（会被整体打成 zip）
 ├── module.prop          # 模块信息与版本
-├── customize.sh         # 刷入时执行：建数据目录、装 App
+├── customize.sh         # 刷入时执行：建数据目录、自动安装内置管理 App
+├── action.sh            # KernelSU 模块页「执行」按钮：直接拉起管理 App（缺失/不一致时先安装）
+├── manager.apk          # 内置管理 App（原版 APK，界面不做任何改动）
 ├── service.sh           # 开机自启：等 boot_completed，复位旋转，拉起 lockd
 ├── uninstall.sh         # 卸载：停 lockd，恢复系统旋转与刷新率
 ├── preset_games.conf    # 预置热门游戏列表
 ├── lockd                # 核心守护进程（Rust 编译产物，静态链接 aarch64 ELF）
-├── webroot/index.html   # 模块 WebUI 介绍页
-└── webroot/index.html   # 模块 WebUI 介绍页（App 需单独下载）
 lockd-rs/                # lockd 的 Rust 源码
 ├── Cargo.toml
 ├── src/main.rs          # 主循环、命令下发、配置加载、状态机
@@ -190,7 +190,7 @@ sh scripts/build.sh
 GH_TOKEN=xxx sh scripts/release.sh
 ```
 
-`scripts/build.sh` 会校验 `module.prop` 与 `webroot/index.html` 中的版本号是否一致，不一致直接退出。
+`scripts/build.sh` 会校验 `module.prop` 的版本号，并确认内置的 `module/manager.apk`、`action.sh` 等必需文件齐全且 `action.sh` 带可执行位。
 
 ## 更新日志
 

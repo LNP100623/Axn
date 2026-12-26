@@ -4,6 +4,16 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.6.2（2026-12-26）
+
+#### 管理 App 并回模块包，刷一个 zip 即可
+
+- **管理 App 重新并入模块包**：`module/manager.apk` 为管理 App v1.6.1 原版 APK（未改动任何代码与 UI，签名不变）；`customize.sh` 刷入时通过 `pm install -r` 自动安装，不再需要单独下载安装。
+- **新增 `module/action.sh`**：KernelSU 模块详情页的「执行」按钮直接拉起 `com.Hyper.Axn/.MainActivity`，打开后的界面与桌面图标打开管理 App 完全一致；若 App 未安装、或内置 APK 与已安装版本不一致（如模块升级），会先静默安装再启动。
+- **移除 `module/webroot/index.html`**：不再提供与 App 不同的模块 WebUI 介绍页，模块页只保留「执行」入口，没有任何单独的 UI。
+- **打包脚本适配**：`mkzip.py` / `checkzip.py` 将 `action.sh` 纳入可执行位校验；`build.sh` 校验 `manager.apk` 与 `action.sh`；`release.sh` 不再单独上传 APK（已随模块 zip 一并发布）；`.gitignore` 放行 `module/manager.apk`（其余 apk 仍忽略）。
+- `module.prop` 版本升至 `v1.6.2`（versionCode 10602），管理 App 保持 v1.6.1 不变。
+
 ## v1.6.1（2026-12-19）
 
 #### 修复与完善（模块 v1.6.1 / 管理 App v1.6.1）

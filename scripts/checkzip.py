@@ -8,7 +8,7 @@ for info in z.infolist():
     perm = mode & 0o777
     flag = ''
     if info.filename in ('lockd', 'META-INF/com/google/android/update-binary',
-                         'customize.sh', 'service.sh', 'uninstall.sh'):
+                         'customize.sh', 'action.sh', 'service.sh', 'uninstall.sh'):
         if not (perm & 0o100):
             bad.append(info.filename)
         flag = ' [需可执行]'

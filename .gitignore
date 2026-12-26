@@ -16,6 +16,8 @@ app/local.properties
 build/
 *.apk
 *.aab
+# 内置管理 App 随模块入库（其余 apk 仍忽略）
+!module/manager.apk
 
 # Rust
 lockd-rs/target/

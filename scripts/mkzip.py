@@ -13,6 +13,7 @@ import zipfile
 # 需要可执行权限的文件
 EXEC = {
     "customize.sh",
+    "action.sh",
     "service.sh",
     "watch.sh",
     "uninstall.sh",
