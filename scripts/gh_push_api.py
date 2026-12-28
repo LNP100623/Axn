@@ -30,9 +30,12 @@ BRANCH = os.environ.get("AXN_BRANCH", "main")
 # 必须涵盖仓库里所有需要保留的路径：配合 base_tree 做增量提交，
 # 白名单漏掉的目录不会被当作「未变更」而保留，只有在切回全量模式时才会出事，
 # 但保留在名单里能避免发布时漏掉对 app/ 的改动。
-SYNC = ["module", "lockd-rs/src", "lockd-rs/tests", "scripts", "app",
+SYNC = ["module", "lockd-rs/src", "lockd-rs/tests", "scripts",
         "_notes", "README.md", "CHANGELOG.md", "update.json", "LICENSE",
         "lockd-rs/Cargo.toml", "lockd-rs/Cargo.lock", ".gitignore"]
+# v1.7.0 起管理界面改为模块 WebUI：允许同步时删掉旧管理端文件
+ALLOW_DELETE_PREFIX = ("app/",)
+ALLOW_DELETE_FILES = {"module/manager.apk"}
 SKIP_EXT = {".orig", ".bak", ".log"}
 SKIP_DIR = {"target", ".gradle", "build", "dist", "__pycache__"}
 
@@ -125,8 +128,22 @@ def main():
     print(f"[gh] blob 上传完成 {len(entries)} 个")
 
     # 3. 建 tree
-    # 必须带 base_tree：不带就是全量快照，SYNC 白名单以外的文件（app/、_notes/
-    # .gitignore、Cargo.lock）会被当成删除，一次推送就能把整个管理端从仓库里抹掉。
+    # 必须带 base_tree：不带就是全量快照，SYNC 白名单以外的文件会被当成删除。
+    # 旧管理端（app/、module/manager.apk）已废弃，这里显式从树里移除。
+    st, cur = req("GET", f"/repos/{REPO}/git/trees/{base_tree}?recursive=1")
+    del_entries = []
+    if st == 200 and cur and "tree" in cur:
+        before_paths = {e["path"] for e in cur["tree"] if e["type"] == "blob"}
+        after_paths = {e["path"] for e in entries}
+        for p in sorted(before_paths - after_paths):
+            if p.startswith(ALLOW_DELETE_PREFIX) or p in ALLOW_DELETE_FILES:
+                del_entries.append({"path": p, "mode": "100644", "type": "blob", "sha": None})
+            else:
+                print(f"[gh][中止] 不允许删除文件：{p}", file=sys.stderr)
+                return 1
+        if del_entries:
+            print(f"[gh] 删除旧管理端文件 {len(del_entries)} 个")
+    entries = entries + del_entries
     st, tree = req("POST", f"/repos/{REPO}/git/trees",
                    {"base_tree": base_tree, "tree": entries})
     if st not in (200, 201):
@@ -142,14 +159,15 @@ def main():
             before = {e["path"] for e in cur["tree"] if e["type"] == "blob"}
             after = {e["path"] for e in new["tree"] if e["type"] == "blob"}
             gone = sorted(before - after)
-            if gone:
-                print(f"[gh][中止] 本次提交会删除 {len(gone)} 个文件：", file=sys.stderr)
-                for p in gone[:20]:
+            bad_gone = [p for p in gone if not (p.startswith(ALLOW_DELETE_PREFIX) or p in ALLOW_DELETE_FILES)]
+            if bad_gone:
+                print(f"[gh][中止] 本次提交会删除 {len(bad_gone)} 个文件：", file=sys.stderr)
+                for p in bad_gone[:20]:
                     print(f"    - {p}", file=sys.stderr)
-                if len(gone) > 20:
-                    print(f"    ... 共 {len(gone)} 个", file=sys.stderr)
+                if len(bad_gone) > 20:
+                    print(f"    ... 共 {len(bad_gone)} 个", file=sys.stderr)
                 return 1
-            print(f"[gh] 删除量核对通过（{len(before)} -> {len(after)}）")
+            print(f"[gh] 删除量核对通过（{len(before)} -> {len(after)}，旧管理端删除 {len(gone)} 个）")
 
     # 4. 建 commit
     ver = "dev"

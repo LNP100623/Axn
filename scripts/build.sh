@@ -30,12 +30,16 @@ CODE=$(sed -n 's/^versionCode=//p' "$MOD/module.prop" | head -1)
 [ -n "$CODE" ] || die "module.prop 里没有 versionCode"
 say "版本：v$VER (code=$CODE)"
 
-# ---------- 校验内置管理 App ----------
-# 管理 App 随模块一起打包（module/manager.apk），缺失或大小异常直接拒绝打包
-[ -f "$MOD/manager.apk" ] || die "缺少内置管理 App：module/manager.apk"
-APK_SIZE=$(wc -c < "$MOD/manager.apk" | tr -d ' ')
-[ "$APK_SIZE" -gt 1000000 ] || die "module/manager.apk 大小异常（$APK_SIZE 字节）"
-say "内置管理 App：manager.apk（$APK_SIZE 字节）"
+# ---------- 校验内置 WebUI ----------
+# v1.7.0 起管理界面就是模块自带的 webroot（无 APK）
+[ -f "$MOD/webroot/index.html" ] || die "缺少模块 WebUI：module/webroot/index.html"
+[ -f "$MOD/webroot/app.js" ] || die "缺少模块 WebUI 脚本：module/webroot/app.js"
+[ -f "$MOD/webroot/style.css" ] || die "缺少模块 WebUI 样式：module/webroot/style.css"
+[ ! -e "$MOD/manager.apk" ] || die "v1.7.0 起不再打包 APK，请删除 module/manager.apk"
+if command -v node >/dev/null 2>&1; then
+    node --check "$MOD/webroot/app.js" || die "webroot/app.js 语法错误"
+fi
+say "内置 WebUI：webroot（index.html / style.css / app.js）"
 
 # lockd 启动日志里的版本要对得上（二进制被 strip 过，找不到不算错）
 if [ -f "$MOD/lockd" ]; then
@@ -45,7 +49,7 @@ if [ -f "$MOD/lockd" ]; then
 fi
 
 # ---------- 检查必需文件 ----------
-for f in customize.sh action.sh service.sh uninstall.sh lockd manager.apk META-INF/com/google/android/update-binary; do
+for f in customize.sh action.sh service.sh uninstall.sh lockd webroot/index.html META-INF/com/google/android/update-binary; do
     [ -f "$MOD/$f" ] || die "缺少必需文件：module/$f"
 done
 [ -x "$MOD/lockd" ] || { say "给 lockd 加执行位"; chmod 755 "$MOD/lockd"; }

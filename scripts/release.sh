@@ -91,8 +91,8 @@ python3 scripts/note.py "$VER" > /tmp/axn-release-note.md
 python3 scripts/gh_release.py create "$REPO" "$TAG" /tmp/axn-release-note.md
 python3 scripts/gh_release.py upload "$REPO" "$TAG" "$OUT"
 
-# ---------- 8. 管理 App 已内置在模块 zip 中 ----------
-# module/manager.apk 随 zip 一起发布：刷入时 customize.sh 自动安装，
-# KernelSU 模块页「执行」按钮（action.sh）直接打开，不再单独上传 APK。
+# ---------- 8. 管理界面已内置为模块 WebUI ----------
+# v1.7.0 起不再打包/发布 APK：管理界面为模块自带的 webroot 网页，
+# KernelSU 模块页「执行」按钮（action.sh）或 WebUI 按钮直接打开。
 
 say "全部完成"

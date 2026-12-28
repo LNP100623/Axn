@@ -1,58 +1,100 @@
 #!/system/bin/sh
-# Hyper Axn · 模块页「执行」按钮（KernelSU action.sh）
-#
-# 用途：直接打开管理 App，界面与点桌面图标打开完全一致，不做任何单独的模块 UI。
-# 若管理 App 尚未安装，或模块内置 APK 与已安装版本不一致（模块升级后），
-# 先用模块内的 manager.apk 静默安装，再拉起 MainActivity。
+# Hyper Axn · 模块页「执行」按钮
+# v1.7.0 起管理界面并入模块 WebUI（webroot/index.html），不再有 APK。
+# 这里直接拉起 KernelSU 管理器的 WebUIActivity，打开的即本模块的 WebUI。
 
 MODDIR=${0%/*}
-[ -f "$MODDIR/manager.apk" ] || MODDIR=/data/adb/modules/axn_lock
 export PATH="$PATH:/system/bin:/system/xbin"
 
-APK="$MODDIR/manager.apk"
-PKG="com.Hyper.Axn"
-ACT="$PKG/$PKG.MainActivity"
-DATA_DIR="/data/adb/rotate_lock_right"
-STAMP="$DATA_DIR/.manager_apk.md5"
-
-if [ ! -f "$APK" ]; then
-    echo "缺少内置管理 App：$APK"
-    exit 1
+MODID=axn_lock
+if [ -f "$MODDIR/module.prop" ]; then
+    PROP_ID=$(sed -n 's/^id=//p' "$MODDIR/module.prop" | head -n 1 | tr -d '\r')
+    [ -n "$PROP_ID" ] && MODID="$PROP_ID"
 fi
 
-mkdir -p "$DATA_DIR" 2>/dev/null
+echo "正在打开 Hyper Axn 管理界面（模块 WebUI）…"
 
-# 用 md5 标记判断已安装的是不是模块内置的这一份 APK
-APK_MD5=$(md5sum "$APK" 2>/dev/null | awk '{print $1}')
-INSTALLED=$(pm path "$PKG" 2>/dev/null | head -n 1)
-
-if [ -z "$INSTALLED" ] || [ "$(cat "$STAMP" 2>/dev/null)" != "$APK_MD5" ]; then
-    echo "正在安装管理 App…"
-    OUT=$(pm install -r "$APK" 2>&1)
-    echo "$OUT"
-    case "$OUT" in
-        *Success*)
-            [ -n "$APK_MD5" ] && echo "$APK_MD5" > "$STAMP"
-            INSTALLED=$(pm path "$PKG" 2>/dev/null | head -n 1)
+open_webui() {
+    pkg="$1"
+    cls="$2"
+    [ -n "$pkg" ] && [ -n "$cls" ] || return 1
+    out=$(am start -f 0x10000000 -n "$pkg/$cls" -d "ksu://webui?id=$MODID" 2>&1)
+    case "$out" in
+        *Error*|*Exception*|*error*|*Permission*)
+            return 1
             ;;
         *)
-            if [ -n "$INSTALLED" ]; then
-                echo "内置版本未覆盖安装（可能已装更新或签名不同的版本），直接打开现有管理 App"
-            else
-                echo "管理 App 安装失败，请检查系统安装权限后重试"
-                exit 1
-            fi
+            echo "$out"
+            return 0
             ;;
     esac
+}
+
+find_activity() {
+    pkg="$1"
+    apk=$(pm path "$pkg" 2>/dev/null | head -n 1 | sed 's/^package://')
+    [ -n "$apk" ] && [ -f "$apk" ] || return 1
+    command -v unzip >/dev/null 2>&1 || return 1
+    cls=$(unzip -p "$apk" AndroidManifest.xml 2>/dev/null | tr -d '\000' | grep -aoE '[A-Za-z0-9_.$]*WebUIActivity' | head -n 1)
+    case "$cls" in
+        "") return 1 ;;
+        .*) cls="$pkg$cls" ;;
+        *.*) ;;
+        *) cls="$pkg.$cls" ;;
+    esac
+    echo "$cls"
+}
+
+detect_running_manager() {
+    for p in /proc/[0-9]*; do
+        [ -r "$p/cmdline" ] || continue
+        name=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null | cut -d' ' -f1)
+        case "$name" in
+            com.sukisu.nova|com.sukisu.ultra|com.resukisu.resukisu|me.weishu.kernelsu|com.rifsxd.ksunext) echo "$name"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+ORDER="com.sukisu.nova com.sukisu.ultra com.resukisu.resukisu me.weishu.kernelsu com.rifsxd.ksunext"
+RUNNING=$(detect_running_manager 2>/dev/null)
+if [ -n "$RUNNING" ]; then
+    ORDER="$RUNNING"
+    for p in com.sukisu.nova com.sukisu.ultra com.resukisu.resukisu me.weishu.kernelsu com.rifsxd.ksunext; do
+        [ "$p" = "$RUNNING" ] || ORDER="$ORDER $p"
+    done
 fi
 
-# 拉起管理 App 的 Launcher Activity（和点桌面图标走的是同一个界面）
-OUT=$(am start -n "$ACT" 2>&1)
-echo "$OUT"
-case "$OUT" in
-    *Error*|*Exception*|*error*)
-        # am 偶发失败时退回 monkey，同样只拉起 Launcher Activity
-        monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
-        ;;
-esac
+started=0
+for pkg in $ORDER; do
+    pm path "$pkg" >/dev/null 2>&1 || continue
+    detected=$(find_activity "$pkg" 2>/dev/null)
+    for cls in $detected com.sukisu.nova.ui.webui.WebUIActivity "$pkg.ui.webui.WebUIActivity" me.weishu.kernelsu.ui.webui.WebUIActivity com.rifsxd.ksunext.ui.webui.WebUIActivity; do
+        [ -n "$cls" ] || continue
+        if open_webui "$pkg" "$cls"; then
+            started=1
+            break
+        fi
+    done
+    [ "$started" = "1" ] && break
+done
+
+if [ "$started" != "1" ]; then
+    for pkg in $ORDER; do
+        pm path "$pkg" >/dev/null 2>&1 || continue
+        token=$(grep -oE 'name="intent_token">[0-9a-fA-F]+' "/data/data/$pkg/shared_prefs/settings.xml" 2>/dev/null | sed 's/.*>//' | head -n 1)
+        [ -z "$token" ] && token=$(grep -oE 'name="intent_token">[0-9a-fA-F]+' "/data/user/0/$pkg/shared_prefs/settings.xml" 2>/dev/null | sed 's/.*>//' | head -n 1)
+        [ -z "$token" ] && continue
+        out=$(am start -a android.intent.action.VIEW -d "ksu://webui?id=$MODID&token=$token" 2>&1)
+        case "$out" in
+            *Error*|*Exception*|*error*) ;;
+            *) echo "$out"; started=1; break ;;
+        esac
+    done
+fi
+
+if [ "$started" != "1" ]; then
+    echo "未能自动打开 WebUI，请返回模块页点击「WebUI / 打开」按钮。"
+    exit 1
+fi
 exit 0

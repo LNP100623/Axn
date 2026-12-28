@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Hyper Axn</title>
+<!-- 引入管理器的安全区变量并启用 edge-to-edge（--safe-area-inset-top/bottom） -->
+<link rel="stylesheet" href="/internal/insets.css">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body class="theme-dark">
+  <!-- 背景层：纯色 / 渐变 / 图片 + 遮罩 -->
+  <div id="bg" aria-hidden="true">
+    <div id="bgSolid" class="bg-layer bg-solid"></div>
+    <div id="bgGradient" class="bg-layer bg-gradient"></div>
+    <img id="bgImage" class="bg-layer bg-image" alt="">
+    <div id="bgVeil" class="bg-layer bg-veil"></div>
+  </div>
+
+  <!-- 页面容器 -->
+  <main id="app">
+    <section id="page-home" class="page" hidden></section>
+    <section id="page-apps" class="page" hidden></section>
+    <section id="page-log" class="page" hidden></section>
+    <section id="page-settings" class="page" hidden></section>
+    <section id="page-about" class="page" hidden></section>
+  </main>
+
+  <!-- 底部悬浮导航栏 -->
+  <nav id="nav" class="glass-nav" role="tablist" aria-label="主导航">
+    <button class="nav-item" data-tab="home" role="tab" aria-label="主页">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5,10.5 L12,3.5 L20.5,10.5 L20.5,20 L14.5,20 L14.5,14.5 L9.5,14.5 L9.5,20 L3.5,20 Z"/></svg>
+      <span>主页</span>
+    </button>
+    <button class="nav-item" data-tab="apps" role="tab" aria-label="应用">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4,4 h6 v6 h-6 Z"/><path d="M14,4 h6 v6 h-6 Z"/><path d="M4,14 h6 v6 h-6 Z"/><path d="M14,14 h6 v6 h-6 Z"/></svg>
+      <span>应用</span>
+    </button>
+    <button class="nav-item" data-tab="log" role="tab" aria-label="日志">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6,3.5 H14 L18.5,8 V20.5 H6 Z"/><path d="M14,3.5 V8 H18.5"/><path d="M9,12 H15.5"/><path d="M9,15.5 H15.5"/></svg>
+      <span>日志</span>
+    </button>
+    <button class="nav-item" data-tab="settings" role="tab" aria-label="设置">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5,7 H20.5"/><path d="M3.5,12 H20.5"/><path d="M3.5,17 H20.5"/><circle cx="8.5" cy="7" r="2.2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="12" r="2.2" fill="currentColor" stroke="none"/><circle cx="9.5" cy="17" r="2.2" fill="currentColor" stroke="none"/></svg>
+      <span>设置</span>
+    </button>
+  </nav>
+
+  <!-- 一次性提示条 -->
+  <div id="snackbar" class="snackbar" hidden></div>
+
+  <!-- 屏幕方向选择底部弹层 -->
+  <div id="sheetWrap" class="sheet-wrap" hidden>
+    <div class="sheet-scrim" data-action="close-sheet"></div>
+    <div class="sheet" id="sheetCard"></div>
+  </div>
+
+  <!-- 卸载确认弹窗 -->
+  <div id="uninstallWrap" class="dialog-wrap" hidden>
+    <div class="dialog-scrim" data-action="uninstall-dismiss"></div>
+    <div class="dialog-card" id="uninstallCard"></div>
+  </div>
+
+  <!-- 强制更新检测/更新层（打开即检测，有新版本时必须更新） -->
+  <div id="updateGate" class="update-gate" hidden>
+    <div class="gate-card" id="gateCard"></div>
+  </div>
+
+  <!-- 背景图片选择器（隐藏） -->
+  <input type="file" id="bgPicker" accept="image/*" hidden>
+
+  <script src="./app.js"></script>
+</body>
+</html>

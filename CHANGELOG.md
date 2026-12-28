@@ -4,6 +4,17 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.7.0（2026-12-28）
+
+#### 管理界面并入模块 WebUI，彻底去掉 APK；打开即检测更新并强制升级到最新版
+
+- **管理 App 改为模块内置 WebUI**：删除 `module/manager.apk` 与旧管理 App 工程（`app/`），管理界面改为模块自带的 `module/webroot/`（`index.html` / `style.css` / `app.js`），UI 与原管理 App 一致：主页 / 应用 / 日志 / 设置 四个页签与底部毛玻璃导航、设备信息卡、开关、强锁帧率档位、应用筛选搜索、屏幕方向底部弹层、日志与诊断包导出、卸载确认弹窗（15 秒自动取消）、外观设置（主题 / 背景 / 模糊 / 不透明度 / 底部导航毛玻璃）与关于页全部保留。
+- **功能保持一致**：方向锁定、退出后保持方向锁定、详细日志、强制锁帧与「烫死机主不掉帧」、games.conf 读写（含全部用户通配展开与原子写入）、重启守护进程、诊断包导出到 Download/HyperAxn、卸载模块等逻辑全部按原 App 移植，通过 KernelSU WebUI 的 root shell 桥（`window.ksu.exec`）执行；应用列表优先使用管理器的 `ksu.pm` 接口（真实应用名、系统标记、分身、`ksu://icon/<包名>` 真实图标），旧管理器无该接口时退回 `pm` 命令。
+- **启动方式**：`module/action.sh` 不再安装/拉起 APK，改为直接拉起 KernelSU 管理器的 `WebUIActivity` 打开本模块 WebUI（自动识别 SukiSU Nova / SukiSU Ultra / ReSukiSU / KernelSU / KernelSU Next 的包名与 Activity，失败时回退 `ksu://webui` 深链）；`customize.sh` 不再安装 APK，刷入时自动卸载旧版 `com.Hyper.Axn` 管理 App 并清理旧的 `.manager_apk.md5`。
+- **强制更新**：WebUI 每次打开先读取模块 `updateJson` 检查更新（raw.githubusercontent 与多个 jsDelivr 镜像并发请求，失败再用 root shell 的 curl / wget 兜底）。远端 `versionCode` 大于本机时弹出不可跳过的「发现新版本」界面，点击「立即更新」自动下载 zip 并调用 `ksud module install`（Magisk 回退 `magisk --install-module`），安装完成后要求重启手机才能继续；仅当更新检查本身因断网失败时提供「离线继续使用」。
+- **打包脚本**：`build.sh` 改为校验 `webroot/index.html`、`app.js`、`style.css` 并用 `node --check` 检查脚本语法，检测到 `manager.apk` 直接拒绝打包；`scripts/gh_push_api.py` 支持同步时删除旧管理端文件（`app/`、`module/manager.apk`）。
+- `module.prop` 版本升至 `v1.7.0`（versionCode 10700）。
+
 ## v1.6.2（2026-12-26）
 
 #### 管理 App 并回模块包，刷一个 zip 即可

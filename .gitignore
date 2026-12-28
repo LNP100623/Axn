@@ -7,24 +7,14 @@ _logs/
 # 历史备份
 _hist/
 
-# Gradle / Android
-app/.gradle/
-app/build/
-app/app/build/
-app/local.properties
+# 临时目录
 .gradle/
 build/
 *.apk
 *.aab
-# 内置管理 App 随模块入库（其余 apk 仍忽略）
-!module/manager.apk
 
 # Rust
 lockd-rs/target/
-
-# 签名私钥（绝不入库）
-app/signing/hyperaxn.jks
-app/signing.properties
 
 # 编辑器 / 系统
 .vscode/
