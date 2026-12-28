@@ -1,0 +1,83 @@
+name: upgrade-v170
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/upgrade-v170.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply prepared v1.7.0 snapshot
+        run: |
+          set -e
+          curl -fsSL --retry 3 -o /tmp/snapshot.zip "https://p3-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/rc/pc/super_tool/9f7620fe30af44ac86566e41b06da6d3.zip?lk3s=8e244e95&rcl=20261228070037D65F29568BF024BC16F7&rrcfp=f512b60b&x-expires=1799709889&x-signature=T4B453YFkoQ7V3f8mnXLHKq9Csc%3D"
+          rm -rf /tmp/snapshot && mkdir -p /tmp/snapshot
+          unzip -q /tmp/snapshot.zip -d /tmp/snapshot
+          cp -a /tmp/snapshot/. ./
+          git rm -r --ignore-unmatch app module/manager.apk
+          git checkout HEAD -- update.json
+          git add -A
+          git config user.name "Hyper Axn Bot"
+          git config user.email "bot@hyperaxn.local"
+          if ! git diff --cached --quiet; then
+            git commit -m "release: v1.7.0 (WebUI + forced update)"
+            git push
+          fi
+
+      - name: Build module zip
+        run: |
+          set -e
+          chmod +x module/action.sh module/customize.sh module/service.sh module/uninstall.sh module/watch.sh
+          sh scripts/build.sh
+
+      - name: Read version
+        id: ver
+        run: |
+          ver=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -1)
+          code=$(sed -n 's/^versionCode=//p' module/module.prop | head -1)
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.ver }}"
+          ZIP="dist/HyperAxn_${TAG}.zip"
+          python3 scripts/note.py "$VER" > /tmp/release-note.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --clobber
+          else
+            gh release create "$TAG" "$ZIP" --title "Hyper Axn $TAG" --notes-file /tmp/release-note.md --target main
+          fi
+
+      - name: Sync update.json and remove one-shot workflow
+        run: |
+          set -e
+          TAG="${{ steps.ver.outputs.tag }}"
+          CODE="${{ steps.ver.outputs.code }}"
+          REPO="${{ github.repository }}"
+          printf '{\n  "version": "%s",\n  "versionCode": %s,\n  "zipUrl": "https://github.com/%s/releases/download/%s/HyperAxn_%s.zip",\n  "changelog": "https://raw.githubusercontent.com/%s/main/CHANGELOG.md"\n}\n' "$TAG" "$CODE" "$REPO" "$TAG" "$TAG" "$REPO" > update.json
+          git rm -f .github/workflows/upgrade-v170.yml
+          git add -A
+          git config user.name "Hyper Axn Bot"
+          git config user.email "bot@hyperaxn.local"
+          if ! git diff --cached --quiet; then
+            git commit -m "release: $TAG"
+            git push
+          fi
