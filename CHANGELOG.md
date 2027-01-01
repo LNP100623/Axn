@@ -4,6 +4,52 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.9.1（2027-01-02）
+
+#### 安装即生效（免重启）：KernelSU 热安装 + 旧管理器兜底 + 模块简介精简
+
+- **修「装上还是显示要重启」**：v1.9.0 的热重载只能由「已经在跑的新版代码」触发，从旧版（v1.8.0 及更早，或 v1.9.0 首次升级）刷入时没人调用。现在由**新包自己的 `customize.sh`** 在安装时触发，不依赖手机里正在跑的旧版本：
+  - **新版 KernelSU（支持热安装）**：`customize.sh` 声明 `MODULE_HOT_INSTALL_REQUEST=true` / `MODULE_HOT_RUN_SCRIPT=hot_reload.sh`，ksud 安装完直接把 `modules_update/axn_lock` 换到 `modules/axn_lock` 并执行 `hot_reload.sh`（新增 restart 模式：停旧 lockd、拉起新 lockd），ksud 输出「Module installed successfully, no reboot required!」。
+  - **旧版 KernelSU / Magisk**：`customize.sh` 延迟 2 秒后台执行 `hot_reload.sh`（`AXN_HOT_KEEP_SRC=1` 保留 `modules_update` 目录，不跟 ksud 收尾抢文件），停旧 lockd、覆盖文件、拉起新 lockd；下次开机按正常更新流程再走一遍，无副作用。
+  - 首次安装同样免重启直接生效；模块处于禁用（`disable`）或标记卸载（`remove`）时不触发，保持原流程。
+- `hot_reload.sh` 支持两种模式：copy（从 `modules_update` 拷贝）与 restart（目录已被管理器换好，只重启 lockd）；两种情况都兼容 `setsid` 缺失（回退 KernelSU busybox / `nohup`），`service.sh` 同样加回退。
+- **WebUI 兼容原生热安装**：`hotReloadPending()` 发现 `modules_update` 里的脚本已被 ksud 消费掉时，改为核对 live `module.prop` 版本是否到位，是则直接判定热重载成功并刷新界面，不再误报「重启后生效」。
+- **模块简介精简**：`module.prop` 的 `description` 改为一句话只列功能（方向满帧锁定、四种方向、全局强锁帧率、烫死机主不掉帧、WebUI、自动更新、看门狗、免重启热重载），去掉说明性长文。
+- `lockd` 版本串同步 `v1.9.1`，`module.prop` versionCode 10901，`update.json` 同步。
+- 注意：旧版 WebUI 页面上的「重启手机后生效」是旧页面写死的文案；用 v1.9.1 触发热重载后实际已生效，关掉 WebUI 重新打开即为新版本界面（v1.9.1 起页面本身也会显示「热重载完成」并自动刷新）。
+
+## v1.9.0（2027-01-01）
+
+#### 自动热重载：刷入新版后免重启直接生效
+
+- **新增 `hot_reload.sh`**：把 KernelSU 刷入但还没重启生效的新包（`/data/adb/modules_update/axn_lock`）直接热覆盖到运行中的模块目录 `/data/adb/modules/axn_lock`，停掉旧 `lockd-sup` + `lockd`，跑一遍新版的 `customize.sh`（保留 `games.conf` 等用户配置），再拉起新版 `lockd`，成功后删掉 `modules_update` 目录避免下次开机重复覆盖。脚本先把自己复制到 `/data/local/tmp/axn_hot_reload.sh` 再 `exec`，避免覆盖自身脚本文件。
+- **两种自动触发**：
+  - 运行中的 `lockd` supervisor 在等待 worker 的 20 秒巡检里检查 `modules_update/axn_lock`，发现 `versionCode` 高于当前版本就自动执行热重载（刷完 zip 不重启，最多 20 秒后新版本生效）；
+  - WebUI 打开时若发现 `modules_update` 里有更高版本，自动热重载并刷新界面；「立即更新」安装完成后也直接热重载生效并自动刷新（`location.reload()`），失败才退回原来的「重启后生效」提示。
+- 版本号严格递增才触发（热重载后新旧 `versionCode` 相等，新 supervisor 不会自己重载自己）；同一份失败包只尝试一次；热重载失败时保留 `modules_update`，重启后 KernelSU 仍会正常安装。
+- `uninstall.sh` 与 WebUI 卸载流程同时清理 `modules_update/axn_lock` 与 `/data/local/tmp/axn_hot_reload.sh`；`customize.sh` 增加 `hot_reload.sh` 执行位，`mkzip.py` / `build.sh` 把它加入必需与可执行文件列表。
+- 说明：从 v1.8.0 及更早版本首次升级到本版时，旧版还没有热重载代码，仍需重启一次；此后（v1.9.0 起）的更新全部免重启。旧版刷完 zip 未重启时也可以手动执行一次 `su -c "sh /data/adb/modules_update/axn_lock/hot_reload.sh"` 立即生效。
+- `module.prop` 版本升至 `v1.9.0`（versionCode 10900），`update.json` 同步。
+
+## v1.8.0（2027-01-01）
+
+#### 修卡顿/电音、修卸载失败、内置看门狗、去掉「执行」按钮
+
+- **修「打游戏卡、帧率不稳、卡出电音」（xaga 诊断定位）**：旧版主循环 60ms（锁定后 80ms）一轮，每轮 fork `dumpsys activity activities`，锁定时再叠加 `dumpsys power`、`dumpsys window displays`（×2）、`dumpsys SurfaceFlinger` 与 `settings get`（每次 `settings`/`wm` 都要冷启动一次 ART VM），峰值每秒 40+ 条重命令，把 system_server 压到掉帧、音频线程都抢不到调度。现在：
+  - 主循环 600ms（未锁定）/ 800ms（锁定）
+  - `dumpsys power` 结果缓存 6 秒（锁定时约 5 秒才真跑一次）；灭屏超过 10 秒降频到 2 秒一轮，亮屏后最迟 2 秒内恢复
+  - 锁定时 `accelerometer_rotation` 核验节流 10 秒（原来每轮一次 `settings get`）
+  - 方向核验 2.5 秒一次，删掉多余的 `front_pkg()` 与第二次 `dumpsys window displays`（角度直接从同一份 dump 解析）
+  - 全局强锁：normal 核对 5 秒 / diehot 压一次 2 秒；游戏内锁帧核对 5 秒
+  - 锁定时每轮只剩一次 `dumpsys activity activities`
+- **Android 13 兼容（锁帧在旧系统上完全无效的根因）**：Android 13 的 `dumpsys SurfaceFlinger` 是 `activeModeId=N` 与 `{id=.., hwcId=.., resolution=.., refreshRate=120.00, ...}`，旧代码只认 Android 14+ 的 `activeMode={id=` / `vsyncRate=`，解析结果全空 → 支持档位为空、锁帧整段跳过、`current_mode_id` 永远 None。现在 `lockd` 与 WebUI（状态页/诊断包）两代格式都认。
+- **修 `wm set-ignore-orientation-request reset` 报错（xaga 诊断 rc=255）**：Android 13 只认 true/1/false/0，`reset` 不生效且保留原值；启动探测时设的 `true` 因此留在系统里，导致每次启动后全系统 letterbox。`detect_env` 改为按探测前值写回，`cleanup_stale_lock` / `apply_unlock` / `service.sh` / `uninstall.sh` / WebUI 全部改发 `false`。
+- **修 WebUI 卸载失败**：`doUninstall` 把 `MOD=... DATA=... touch ...` 用空格拼成一行，sh 的前缀赋值只对紧跟的那条命令生效，后面的 `$MOD` / `$DATA` 全是空 → `rm -rf $MOD` 变成 `rm -rf`，什么都没删。现在每个赋值单独 `;`、先 `cd /`，先停 supervisor 再停 worker、跑 `uninstall.sh`、兜底复位系统设置，再连续三次 `rm -rf` 删除模块目录 / `modules_update/axn_lock` / 数据目录 / 更新包缓存，删不掉时用 `ksud module uninstall` + `remove` 标记兜底。
+- **内置看门狗（删除 watch.sh）**：`lockd` 自身拆成 supervisor（进程名 `lockd-sup`，flock 单实例，`oom_score_adj=-1000`）+ worker（`--worker`）。supervisor 阻塞 `waitpid`，平时 0 轮询 0 CPU；worker 退出 0.5 秒内自动重拉（指数退避至 5 秒），超过 120 秒没写心跳（`.beat` 每 30 秒更新）判定卡死并 kill 重拉；模块被禁用/标记卸载/lockd 被删时两者一起退出。worker 另有独立 flock 兜底单实例。旧 `watch.sh` 的 PID 文件跨重启复用、`sh` 进程易被 LMK 杀等问题一并消失。
+- **去掉 KernelSU 模块页「执行」按钮**：删除 `module/action.sh` 及打包/校验脚本里的引用；管理入口只保留 WebUI「打开」按钮。`customize.sh` 与 `module.prop` 文案同步更新。
+- WebUI：主页新增「看门狗」状态行；`restartLockdQuiet` 改为先杀 `lockd-sup` 再杀 `lockd`；`loadModuleState` / 诊断包各只 dump 一次 SurfaceFlinger，诊断包新增看门狗 PID 与 SF 档位原始输出。
+- `module.prop` 版本升至 `v1.8.0`（versionCode 10800），`update.json` 同步。
+
 ## v1.7.0（2026-12-28）
 
 #### 管理界面并入模块 WebUI，彻底去掉 APK；打开即检测更新并强制升级到最新版

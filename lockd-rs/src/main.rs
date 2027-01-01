@@ -79,10 +79,38 @@ const LOCK_STALE: &str = "/data/adb/rotate_lock_right/.lock_stale";
 /// 锁定时长守卫：连这些轮都没能生效就换下一套命令重试
 const LOCK_RETRY_ROUNDS: u32 = 4;
 
-/// 未锁定时轮询间隔。原 C 版是 350ms，这是「进游戏迟迟不锁」的主因
-const LOOP_MS: u64 = 60;
-/// 锁定后轮询间隔
-const LOOP_LOCKED_MS: u64 = 80;
+/// 未锁定时轮询间隔。
+///
+/// v1.8.0：原 60ms。每轮都要 fork 一次 `dumpsys activity activities`（全量文本，
+/// system_server 侧几十毫秒 CPU），80ms 一轮时还在锁定期叠加 `dumpsys power`、
+/// `dumpsys window displays`、`settings get`（每次都要冷启动一次 ART VM），
+/// 每秒 40+ 条重命令 —— 这就是 xaga 诊断里「打游戏卡、帧率不稳、卡电音」的真凶。
+/// 现在 600ms：进游戏上锁最多晚 0.6 秒，肉眼无感。
+const LOOP_MS: u64 = 600;
+/// 锁定后轮询间隔（原 80ms → 800ms，退出游戏回到桌面约 1 秒内解锁）
+const LOOP_LOCKED_MS: u64 = 800;
+/// 亮度状态缓存时长：`dumpsys power` 同样不便宜。
+/// 6 秒 + 方向核验 2.5 秒一次 → 锁定时 `dumpsys power` 实际约 5 秒才跑一次；
+/// 灭屏后最多晚 6 秒切到慢速轮询，期间 enforce_rot 的 10 次连续异常阈值（≈25 秒）
+/// 远大于它，不会因缓存误判重建方向锁。
+const AWAKE_TTL_MS: u64 = 6000;
+/// 锁定时 `accelerometer_rotation` 核验间隔（`settings` 每次都是一次 JVM 启动）
+const ACC_CHECK_MS: u64 = 10000;
+/// 方向锁核验间隔
+const ROT_CHECK_MS: u64 = 2500;
+/// 全局强锁帧率：normal 核对间隔 / diehot 无条件下发间隔
+const FORCE_NORMAL_MS: u64 = 5000;
+const FORCE_DIEHOT_MS: u64 = 2000;
+/// 游戏内锁帧核对间隔
+const GAME_FPS_MS: u64 = 5000;
+
+/// 二进制版本（写进启动日志，与 module.prop 对齐）
+const VERSION: &str = "v1.9.1";
+/// worker 心跳文件：每 30 秒写一次，supervisor 用它判断 worker 是否卡死
+const BEAT: &str = "/data/adb/rotate_lock_right/.beat";
+const BEAT_EVERY_MS: u64 = 30000;
+/// worker 超过这么久没心跳就当卡死，杀掉重拉
+const STALL_MS: u64 = 120000;
 /// 连续这么多轮 unrecognized 才释放（短暂系统浮层不抖动）
 const UNKNOWN_ROUNDS: u32 = 3;
 
@@ -348,6 +376,23 @@ fn pick_mode(supported: &[(i32, u32)], want: i32) -> Option<(i32, u32)> {
     supported.last().copied()
 }
 
+// ============================ 解析辅助 ============================
+
+/// 从 `dumpsys window displays`（主屏段）里取 `mRotation=N`。
+fn parse_display_rotation(dump: &str) -> Option<i32> {
+    for line in dump.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("mRotation=") {
+            // mRotation=1 mDeferredRotationPauseCount=0
+            let v = rest.split_whitespace().next()?.parse::<i32>().ok()?;
+            if (0..=3).contains(&v) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 // ============================ 状态机 ============================
 
 struct Daemon {
@@ -427,6 +472,12 @@ struct Daemon {
     /// 这条原本每 80ms 打一次，从状态栏下拉停留时会刷出几十行，
     /// 把真正的关键行挤掉，排查时毫无用处。
     last_obj_log: Option<Instant>,
+    /// `dumpsys power` 结果缓存 (采样时刻, 是否亮屏)
+    awake_cache: Option<(Instant, bool)>,
+    /// 上次 `accelerometer_rotation` 核验时刻
+    last_acc_check: Option<Instant>,
+    /// 上次写心跳文件时刻
+    last_beat: Option<Instant>,
 }
 
 impl Daemon {
@@ -465,6 +516,9 @@ impl Daemon {
             locked_at: None,
             screen_off_released: false,
             unknown_since: None,
+            awake_cache: None,
+            last_acc_check: None,
+            last_beat: None,
         }
     }
 
@@ -595,19 +649,32 @@ impl Daemon {
         parse::obscured_fullscreen(&tasks).map(|t| t.pkg.clone())
     }
 
-    /// 屏幕是否亮着
+    /// 屏幕是否亮着（AWAKE_TTL_MS = 6 秒缓存）。
+    ///
+    /// v1.7.0 及以前每个主循环、每次 enforce_rot 都跑一次 `dumpsys power`，
+    /// 80ms 一轮时等于每秒 20+ 次，纯属白烧 CPU。这里缓存 AWAKE_TTL_MS，
+    /// 亮灭屏最多晚 2 秒感知，足够。
     fn awake(&mut self) -> bool {
-        match self.cmd.capture("/system/bin/dumpsys", &["power"]) {
+        if let Some((t, v)) = self.awake_cache {
+            if t.elapsed() < Duration::from_millis(AWAKE_TTL_MS) {
+                return v;
+            }
+        }
+        let v = match self.cmd.capture("/system/bin/dumpsys", &["power"]) {
             Some(s) => {
+                let mut r = true;
                 for line in s.lines() {
                     if let Some(v) = line.trim().strip_prefix("mWakefulness=") {
-                        return v.starts_with("Awake");
+                        r = v.starts_with("Awake");
+                        break;
                     }
                 }
-                true
+                r
             }
             None => true,
-        }
+        };
+        self.awake_cache = Some((Instant::now(), v));
+        v
     }
 
     // ---------------- 方向读取 ----------------
@@ -747,17 +814,7 @@ impl Daemon {
     /// 读主屏实际 rotation（0..3），用于核验锁是否真的生效。
     fn read_display_rotation(&mut self) -> Option<i32> {
         let dump = self.main_display_dump()?;
-        for line in dump.lines() {
-            let t = line.trim_start();
-            if let Some(rest) = t.strip_prefix("mRotation=") {
-                // mRotation=1 mDeferredRotationPauseCount=0
-                let v = rest.split_whitespace().next()?.parse::<i32>().ok()?;
-                if (0..=3).contains(&v) {
-                    return Some(v);
-                }
-            }
-        }
-        None
+        parse_display_rotation(&dump)
     }
 
     /// 主屏当前是否处于 `fixed-to-user-rotation` 钉死状态。
@@ -858,6 +915,8 @@ impl Daemon {
         self.applied_rot = rot;
         self.rot_miss_rounds = 0;
         self.last_rot_check = Some(Instant::now());
+        // 刚锁完，让下一轮立刻核验一次 acc（之后按 ACC_CHECK_MS 节流）
+        self.last_acc_check = None;
     }
 
     /// 当前要应用 compat 的包名（游戏配置值；manual 模式返回当前前台游戏）。
@@ -1108,21 +1167,16 @@ impl Daemon {
             return;
         }
 
-        // 确认前台还是锁定的那个应用，否则不动（避免游戏在后台时和系统抢）
-        if !self.locked_pkg.starts_with("@manual") {
-            let fg_ok = self
-                .front_pkg()
-                .map(|p| p == self.locked_pkg)
-                .unwrap_or(false);
-            if !fg_ok {
-                return;
-            }
-        }
-
-        // 2 秒核验一次。**这是唯一允许的写入触发点，且必须低频。**
+        // 每 2.5 秒核验一次。**这是唯一允许的写入触发点，且必须低频。**
+        //
+        // 注意：以前这里还有一次 front_pkg()（又一次 dumpsys activity）和
+        // 一次 read_display_rotation()（第二次 dumpsys window displays），
+        // 每 2 秒白跑两条重命令。调用方（tick 的 manual 分支 / handle_foreground_full
+        // 的游戏分支）已经确认前台就是锁定目标，不需要再查；角度也从下面这份
+        // dump 里直接解析。
         let due = self
             .last_rot_check
-            .map(|t| t.elapsed() >= Duration::from_millis(2000))
+            .map(|t| t.elapsed() >= Duration::from_millis(ROT_CHECK_MS))
             .unwrap_or(true);
         if !due {
             return;
@@ -1151,7 +1205,7 @@ impl Daemon {
         //
         // 所以还要比对**实际角度**。但角度不能一偏就重发（那正是抖动的来源），
         // 必须连续确认多次，远超系统重排的时间尺度。
-        let actual = self.read_display_rotation();
+        let actual = parse_display_rotation(&dump);
         let angle_wrong = actual != Some(want);
 
         let broken = !fixed_on || !mode_locked || letterboxed;
@@ -1320,8 +1374,10 @@ impl Daemon {
             .unwrap_or_default();
         self.cmd
             .run("/system/bin/wm", &["fixed-to-user-rotation", "default"]);
+        // 不能再写 `reset`：Android 13 的 wm 只认 true/1/false/0，传 reset 直接
+        // rc=255 且值原样保留（xaga 上就是这样把 ignore 卡死在 true）。
         self.cmd
-            .run("/system/bin/wm", &["set-ignore-orientation-request", "reset"]);
+            .run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
         // 自动旋转还回去：尊重「退出后保持方向锁定」开关，避免开机/重启守护
         // 把用户原本关闭的自动旋转强行打开。
         let keep = std::path::Path::new(KEEP_LOCK_AFTER_EXIT).exists();
@@ -1349,7 +1405,8 @@ impl Daemon {
         self.cmd.run("/system/bin/settings", &["put", "system", "user_rotation", "0"]);
         // 先退 fixed-to-user-rotation 再改 acc，否则会被压回 0
         self.cmd.run("/system/bin/wm", &["fixed-to-user-rotation", "default"]);
-        self.cmd.run("/system/bin/wm", &["set-ignore-orientation-request", "reset"]);
+        // 与 cleanup_stale_lock 同理：Android 13 不认 reset（rc=255 不生效），发 false
+        self.cmd.run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
         // 固定锁已退出，把残留标记一并消掉
         let _ = fs::remove_file(LOCK_STALE);
         // 优先还原用户原本的自动旋转设置，没有记录才按 keep 开关决定
@@ -1367,6 +1424,7 @@ impl Daemon {
         self.applied_rot = 0;
         self.rot_miss_rounds = 0;
         self.last_rot_check = None;
+        self.last_acc_check = None;
         self.locked_at = None;
         self.screen_off_released = false;
         self.pending_since = None;
@@ -1384,9 +1442,20 @@ impl Daemon {
     /// 用户看到的就是「竖横横竖乱跳」。方向由 apply_lock / enforce_rot 负责，
     /// 这个函数只管 acc。
     fn enforce_acc_off(&mut self) {
+        // 节流 10 秒。`settings get` 是一次完整的 app_process（ART VM）冷启动，
+        // 以前每 80ms 一次 = 每秒 12 次 JVM 启动，光这一条就能把游戏卡成幻灯片。
+        let due = self
+            .last_acc_check
+            .map(|t| t.elapsed() >= Duration::from_millis(ACC_CHECK_MS))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.last_acc_check = Some(Instant::now());
         if self.cmd.settings_get("accelerometer_rotation").as_deref() != Some("0") {
             self.cmd
                 .run("/system/bin/settings", &["put", "system", "accelerometer_rotation", "0"]);
+            self.last_acc_check = Some(Instant::now());
         }
     }
 
@@ -1422,7 +1491,7 @@ impl Daemon {
         if want <= 0 {
             return;
         }
-        let gap = if diehot { 1500 } else { 1000 };
+        let gap = if diehot { FORCE_DIEHOT_MS } else { FORCE_NORMAL_MS };
         let due = self
             .last_force
             .map(|t| t.elapsed() >= Duration::from_millis(gap))
@@ -1553,7 +1622,7 @@ impl Daemon {
         // 80ms 一轮会把 log 刷成几百行、也白白耗电。
         let due = self
             .last_game_force
-            .map(|t| t.elapsed() >= Duration::from_millis(1000))
+            .map(|t| t.elapsed() >= Duration::from_millis(GAME_FPS_MS))
             .unwrap_or(true);
         if !due {
             return;
@@ -1597,6 +1666,11 @@ impl Daemon {
     ///
     /// 注意：这里的 mode id 必须是 SurfaceFlinger 那套（sfModeId），
     /// 不能拿 `cmd display get-active-mode` 的 DisplayManager Mode ID 来比。
+    ///
+    /// 兼容两代 dump 格式（xaga / Android 13 上曾整段解析失败，supported 为空
+    /// → 锁帧完全失效）：
+    ///   Android 14+：`{id=0, hwcId=0, ..., vsyncRate=120.00, ...}`
+    ///   Android 13 ：`{id=0, hwcId=0, resolution=1080x2400, refreshRate=120.00, dpi=..., group=0}`
     fn ensure_supported(&mut self) {
         if !self.supported.is_empty() {
             return;
@@ -1607,13 +1681,17 @@ impl Daemon {
         };
         let mut list: Vec<(i32, u32)> = Vec::new();
         for line in dump.lines() {
-            if !line.contains("vsyncRate=") || !line.contains("id=") {
+            let rate_key = if line.contains("vsyncRate=") && line.contains("id=") {
+                "vsyncRate="
+            } else if line.contains("refreshRate=") && line.contains("hwcId=") {
+                "refreshRate="
+            } else {
                 continue;
-            }
+            };
             let rate = line
-                .split("vsyncRate=")
+                .split(rate_key)
                 .nth(1)
-                .and_then(|r| r.split(|c: char| c == '.' || c == ' ').next())
+                .and_then(|r| r.split(|c: char| c == '.' || c == ' ' || c == ',').next())
                 .and_then(|v| v.parse::<i32>().ok());
             let mid = line.split("id=").nth(1).and_then(|r| {
                 r.trim_start()
@@ -1638,12 +1716,24 @@ impl Daemon {
     /// 必须用 SurfaceFlinger 的 activeMode：`cmd display get-active-mode` 返回的是
     /// DisplayManager 那套 Mode ID（60Hz=3、90Hz=2、120Hz=1），与 SurfaceFlinger 1035
     /// 要求的 id（60Hz=2、90Hz=1、120Hz=0）不是一套，拿来比会每轮都误判成「没锁上」。
+    ///
+    /// Android 14+ 输出 `activeMode={id=N, ...}`；Android 13 输出 `activeModeId=N`。
     fn current_mode_id(&mut self) -> Option<u32> {
         let out = self.cmd.capture("/system/bin/dumpsys", &["SurfaceFlinger"])?;
         for line in out.lines() {
             if let Some(pos) = line.find("activeMode={id=") {
                 let rest = &line[pos + "activeMode={id=".len()..];
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u32>() {
+                    return Some(n);
+                }
+            } else if let Some(pos) = line.find("activeModeId=") {
+                let rest = &line[pos + "activeModeId=".len()..];
+                let digits: String = rest
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
                 if let Ok(n) = digits.parse::<u32>() {
                     return Some(n);
                 }
@@ -1658,6 +1748,13 @@ impl Daemon {
         self.cmd.log.refresh();
         self.reload_config_if_changed();
         self.reload_force_if_changed();
+
+        // 灭屏：不读任务栈、不压帧率（屏幕都关了，压刷新率没意义还费电）。
+        // 已锁定的状态保持不动，亮屏后由 enforce_rot 核验，不会掉方向锁。
+        // awake 有 6 秒缓存，灭屏后最多多跑 6 秒正常逻辑就进入慢速待机。
+        if !self.awake() {
+            return;
+        }
 
         // 全局强锁帧率：独立开关，不看总开关也不看前台是哪个应用。
         // 放在所有 return 之前，保证每轮都会核对一次。
@@ -1883,9 +1980,13 @@ impl Daemon {
             .run("/system/bin/wm", &["set-ignore-orientation-request", "true"]);
         let after = read_flag(self);
         self.ignore_ok = matches!((before, after), (Some(false), Some(true)));
-        // 恢复原状
+        // 恢复原状：一律写回 false（模块要的是全屏，不要 letterbox）。
+        // 老代码写 `reset`，Android 13 的 wm 直接 rc=255 不生效 —— 探测时设的
+        // true（或旧版留下的 true）就留在系统里了（xaga 诊断：每次启动后
+        // ignore=true 直到第一次锁定），期间所有应用被迫 letterbox。
+        // true/1/false/0 是所有 Android 版本都认的参数。
         self.cmd
-            .run("/system/bin/wm", &["set-ignore-orientation-request", "reset"]);
+            .run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
 
         self.cmd.log.say(&format!(
             "ROM={} ignore_orientation_usable={} before={:?} after={:?}",
@@ -2194,35 +2295,83 @@ fn ensure_data_dir() {
     let _ = fs::create_dir_all(DATA);
 }
 
-/// 用 flock 保证同一时刻只有一个 lockd 在跑。
-///
-/// App 的「重启守护」是 `pkill -x lockd` + `setsid lockd`，而看门狗
-/// 发现进程没了也会拉起一个；两边几乎同时动手就会出现两个 lockd
-/// 并存（真机实测到 ppid 分别是看门狗与 init 的两个实例）。
-/// 两个进程各自维护一份 `locked` 状态、各自下发锁定序列，容易互相踩。
-///
-/// 拿不到锁就说明已有实例在跑，直接退出：与看门狗的语义一致
-/// （它也是发现已有的在跑就不重复拉起）。
-fn acquire_single_instance() -> Option<fs::File> {
+/// 模块目录：lockd 二进制自己所在的目录（正常是 /data/adb/modules/axn_lock）。
+fn module_dir() -> &'static str {
+    static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+            .unwrap_or_default()
+    })
+}
+
+/// 模块被禁用（disable）、标记卸载（remove）或 lockd 被删 —— 都该退出。
+fn module_gone() -> bool {
+    let dir = module_dir();
+    if dir.is_empty() {
+        return false;
+    }
+    let p = std::path::Path::new(dir);
+    p.join("disable").exists() || p.join("remove").exists() || !p.join("lockd").exists()
+}
+
+/// 写 /proc/self/comm（进程名）：supervisor 叫 lockd-sup，
+/// 这样 `pgrep -x lockd` / `pidof lockd` 永远只命中 worker 一个 PID。
+fn set_comm(name: &str) {
+    let _ = fs::write("/proc/self/comm", name);
+}
+
+/// 尽量把 oom_score_adj 调到最低，降低被 LMK 杀掉的概率；没权限就算了。
+fn protect_oom(adj: i32) {
+    let _ = fs::write("/proc/self/oom_score_adj", adj.to_string());
+}
+
+/// 写一次心跳（更新 .beat 的 mtime）。每 30 秒一次，不是每轮都写，省闪存。
+fn write_beat() {
+    let _ = fs::write(BEAT, "1");
+}
+
+/// 心跳是否还新鲜（STALL_MS 内写过于 .beat）。
+fn beat_is_fresh() -> bool {
+    match fs::metadata(BEAT).and_then(|m| m.modified()) {
+        Ok(t) => t
+            .elapsed()
+            .map(|d| d.as_millis() < STALL_MS as u128)
+            .unwrap_or(true),
+        Err(_) => false,
+    }
+}
+
+/// 用 flock 拿锁：supervisor 用 lockd.lock，worker 用 lockd.worker.lock。
+fn acquire_file_lock(path: &str, tries: u32, wait_ms: u64) -> Option<fs::File> {
     use std::os::unix::io::AsRawFd;
-    let path = format!("{}/lockd.lock", DATA);
     let f = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .open(&path)
+        .open(path)
         .ok()?;
-    // App 的「重启守护」是 pkill 后立刻拉起，旧进程可能还没完全退出。
-    // 直接退出会让这次重启白点一下，所以先等一会儿再放弃。
-    for _ in 0..SINGLE_WAIT_TRIES {
+    for i in 0..tries.max(1) {
         // LOCK_EX(2) | LOCK_NB(4)：非阻塞排他锁
         let rc = unsafe { libc_flock(f.as_raw_fd(), 2 | 4) };
         if rc == 0 {
             return Some(f);
         }
-        thread::sleep(Duration::from_millis(SINGLE_WAIT_MS));
+        if i + 1 < tries.max(1) {
+            thread::sleep(Duration::from_millis(wait_ms));
+        }
     }
     None
+}
+
+/// 用 flock 保证同一时刻只有一个 supervisor 在跑。
+///
+/// WebUI 的「重启守护」是 pkill 后立刻 setsid 拉起，旧进程释放锁需要一点时间，
+/// 所以等一会儿再放弃（SINGLE_WAIT_TRIES × SINGLE_WAIT_MS）。
+fn acquire_single_instance() -> Option<fs::File> {
+    let path = format!("{}/lockd.lock", DATA);
+    acquire_file_lock(&path, SINGLE_WAIT_TRIES, SINGLE_WAIT_MS)
 }
 
 /// 直接声明 `flock(2)`，不引入 libc crate（当前工程零依赖）。
@@ -2233,54 +2382,257 @@ extern "C" {
     fn libc_flock(fd: i32, operation: i32) -> i32;
 }
 
-fn main() {
-    ensure_data_dir();
-    // 单实例：拿不到锁说明已有 lockd 在跑，直接退出。
-    //
-    // 这一行必须在写任何日志之前，否则两个实例会把同一份日志搅乱，
-    // 排障时分不清哪条属于哪个进程。
-    let _lock = match acquire_single_instance() {
+// ============================ worker / supervisor ============================
+
+/// worker：真正干活的监视循环（方向锁 + 帧率锁）。
+fn run_worker() {
+    // 单 worker 锁：防止旧 supervisor 被单独 kill 后遗留的 worker 和新 worker 并存。
+    let _worker_lock = match acquire_file_lock(&format!("{}/lockd.worker.lock", DATA), 1, 0) {
         Some(f) => f,
         None => return,
     };
+
     let mut d = Daemon::new();
-    d.cmd.log.say(&format!("lockd v1.6.1 (rust) 启动 pid={}", std::process::id()));
+    d.cmd.log.say(&format!(
+        "lockd {} (rust) 启动 pid={}",
+        VERSION,
+        std::process::id()
+    ));
     d.detect_env();
     d.cleanup_stale_lock();
     d.prune_uninstalled_once();
     d.reload_config_if_changed();
     d.prime_compat();
 
-    // 启动时不要盲改系统状态：只在确实知道自己在锁的时候才复位。
-    // 旧实现这里写 `if d.locked` 而 d.locked 初值恒 false，等于没做事，
-    // 但会让人误以为已经复位。这里明确只做数据目录准备。
     let _ = std::path::Path::new(&format!("{}/.started", DATA));
 
+    write_beat();
     let mut last_awake = Instant::now();
-    let mut idle_rounds: u32 = 0;
     loop {
-        d.tick();
-        let wait = if d.locked { LOOP_LOCKED_MS } else { LOOP_MS };
-        thread::sleep(Duration::from_millis(wait));
+        if module_gone() {
+            d.cmd.log.say("模块已禁用/卸载，lockd 退出");
+            return;
+        }
+        let beat_due = d
+            .last_beat
+            .map(|t| t.elapsed() >= Duration::from_millis(BEAT_EVERY_MS))
+            .unwrap_or(true);
+        if beat_due {
+            d.last_beat = Some(Instant::now());
+            write_beat();
+        }
 
-        // 灭屏降频省电，但必须**亮屏后立刻恢复**。
-        //
-        // 旧逻辑：`if !awake() && last_awake.elapsed() > 30s { sleep 1.5s }`，
-        // 而 `last_awake` 只在 else 分支更新 —— 一旦进入降频分支，
-        // last_awake 就不再更新，亮屏后要再等满 30 秒才恢复满速轮询。
-        // 用户从锁屏解锁回游戏时，正好撞上这段慢速期，方向就锁不回来
-        // （真机复现：锁屏→解锁后 rot=0，日志里连一条 locked 都没有）。
+        d.tick();
+
+        // 睡眠间隔：
+        // - 锁定中 800ms / 未锁定 600ms（v1.8.0 起，原 80/60ms 会把系统卡爆）
+        // - 灭屏超过 10 秒再放慢到 2 秒；亮屏立刻恢复（awake 有 2 秒缓存）
         let awake_now = d.awake();
         if awake_now {
             last_awake = Instant::now();
-            idle_rounds = 0;
+        }
+        let base = if d.locked { LOOP_LOCKED_MS } else { LOOP_MS };
+        let wait = if !awake_now && last_awake.elapsed() > Duration::from_secs(10) {
+            2000
         } else {
-            idle_rounds = idle_rounds.saturating_add(1);
-            // 只在「持续灭屏超过 30 秒」时降频，且每 20 轮才多睡一次，
-            // 保证一解锁最迟 80ms 内就恢复检测。
-            if last_awake.elapsed() > Duration::from_secs(30) && idle_rounds % 20 == 0 {
-                thread::sleep(Duration::from_millis(1000));
+            base
+        };
+        thread::sleep(Duration::from_millis(wait));
+    }
+}
+
+/// 读 module.prop 里的 versionCode。
+fn read_version_code(path: &std::path::Path) -> Option<i64> {
+    let txt = fs::read_to_string(path).ok()?;
+    for line in txt.lines() {
+        if let Some(v) = line.trim().strip_prefix("versionCode=") {
+            if let Ok(n) = v.trim().parse::<i64>() {
+                return Some(n);
             }
         }
     }
+    None
+}
+
+/// 检查是否有刚刷入、还没重启生效的更新包（KernelSU 刷 zip 时先解压到
+/// `/data/adb/modules_update/axn_lock`）。有则返回 (签名, hot_reload.sh 路径)。
+///
+/// 只认 `versionCode` 严格大于当前运行版本的包：热重载脚本把文件覆盖进
+/// `/data/adb/modules/axn_lock` 后，新旧版本号相等，新建的 supervisor
+/// 就不会再触发一次，避免自己重载自己。
+fn pending_update() -> Option<(String, String)> {
+    let dir = module_dir();
+    if dir.is_empty() {
+        return None;
+    }
+    let cur = std::path::Path::new(dir);
+    let adb = cur.parent()?.parent()?;
+    let pending = adb.join("modules_update").join("axn_lock");
+    let script = pending.join("hot_reload.sh");
+    if !pending.join("module.prop").is_file() || !script.is_file() {
+        return None;
+    }
+    let cur_code = read_version_code(&cur.join("module.prop"))?;
+    let new_code = read_version_code(&pending.join("module.prop"))?;
+    if new_code <= cur_code {
+        return None;
+    }
+    // 签名带 versionCode + 脚本 mtime：同一份包只尝试一次，失败不反复刷
+    let mt = fs::metadata(&script)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((
+        format!("{}:{}", new_code, mt),
+        script.to_string_lossy().to_string(),
+    ))
+}
+
+/// supervisor：内置看门狗。
+///
+/// 取代旧的 watch.sh（每 2 秒 pgrep 一次、PID 文件跨重启 PID 复用会误判
+/// 「已有看门狗」而直接退出、sh 进程没人保护容易被 LMK 杀）。
+/// 这里用 waitpid/try_wait 阻塞等子进程退出 —— 平时 0 轮询、0 CPU；
+/// worker 挂了 0.5 秒内重拉，指数退避到 5 秒；worker 卡死（超过 STALL_MS
+/// 没写心跳）也会被 kill 掉重拉。自身 oom_score_adj=-1000。
+fn run_supervisor() {
+    let mut log = Logger::new();
+    log.say(&format!(
+        "lockd {} 看门狗启动 pid={}（内置 supervisor，自动拉起 worker）",
+        VERSION,
+        std::process::id()
+    ));
+    set_comm("lockd-sup");
+    protect_oom(-1000);
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => std::path::PathBuf::from(format!("{}/lockd", module_dir())),
+    };
+
+    let mut backoff_ms: u64 = 500;
+    let mut tried_pending: Option<String> = None;
+    loop {
+        if module_gone() {
+            log.say("模块已禁用/卸载，看门狗退出");
+            return;
+        }
+        // 自动热重载：用户刚在管理器里刷了新版 zip（已在 modules_update/axn_lock），
+        // 不需要重启手机 —— 直接调新版的 hot_reload.sh 热覆盖文件并重启 lockd。
+        // 该脚本会先 `pkill -x lockd-sup` 杀掉本进程，正常情况下走不到它返回。
+        if let Some((sig, script)) = pending_update() {
+            if tried_pending.as_deref() != Some(sig.as_str()) {
+                tried_pending = Some(sig);
+                log.say(&format!("发现待生效更新，自动热重载：{}", script));
+                let _ = std::process::Command::new("/system/bin/sh")
+                    .arg(&script)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                if module_gone() {
+                    log.say("模块已禁用/卸载，看门狗退出");
+                    return;
+                }
+                if pending_update().is_none() {
+                    // 脚本已删掉待生效目录（说明拷贝成功并拉起了新 lockd）
+                    log.say("热重载完成，旧看门狗退出让位");
+                    return;
+                }
+                log.say("热重载未完成，继续由旧看门狗接管");
+            }
+        }
+        // 清掉上一轮的心跳，避免 worker 刚起来被误判成「卡死」
+        let _ = fs::remove_file(BEAT);
+        let spawn_at = Instant::now();
+        let mut child = match std::process::Command::new(&exe)
+            .arg("--worker")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                log.say(&format!(
+                    "拉起 worker 失败：{}，{}ms 后重试",
+                    e, backoff_ms
+                ));
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(5000);
+                continue;
+            }
+        };
+        let pid = child.id();
+        log.say(&format!("worker 已启动 pid={}", pid));
+
+        // 阻塞等待 worker 退出；每 20 秒醒一次做三项轻量检查：
+        // 模块是否被卸载 / worker 是否卡死（心跳过期）/ 是否有待热重载的更新包。
+        let code: String = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break format!("{}", st),
+                Ok(None) => {}
+                Err(_) => break "wait-err".to_string(),
+            }
+            thread::sleep(Duration::from_secs(20));
+            if module_gone() {
+                let _ = child.kill();
+                let _ = child.wait();
+                log.say("模块已禁用/卸载，停止 worker 并退出");
+                return;
+            }
+            if let Some((sig, _)) = pending_update() {
+                if tried_pending.as_deref() != Some(sig.as_str()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break "update".to_string();
+                }
+            }
+            if spawn_at.elapsed() > Duration::from_millis(STALL_MS) && !beat_is_fresh() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break "stalled（超过 120 秒没心跳，判定卡死）".to_string();
+            }
+        };
+        if code == "update" {
+            // 回到外层循环顶部：那里会触发自动热重载
+            continue;
+        }
+        if module_gone() {
+            log.say("模块已禁用/卸载，看门狗退出");
+            return;
+        }
+        let alive = spawn_at.elapsed();
+        log.say(&format!(
+            "worker(pid={}) 退出（{}，运行 {} 秒），{}ms 后自动拉起",
+            pid, code, alive.as_secs(), backoff_ms
+        ));
+        // 退避：稳定跑过 30 秒又挂 → 当偶发，500ms 就拉；刚起就挂 → 指数退避到 5 秒
+        if alive < Duration::from_secs(30) {
+            backoff_ms = (backoff_ms * 2).min(5000);
+        } else {
+            backoff_ms = 500;
+        }
+        thread::sleep(Duration::from_millis(backoff_ms));
+    }
+}
+
+fn main() {
+    ensure_data_dir();
+
+    // worker 子进程模式：不抢 supervisor 的 flock，由 supervisor 负责单实例
+    if std::env::args().any(|a| a == "--worker") {
+        protect_oom(-1000);
+        run_worker();
+        return;
+    }
+
+    // supervisor 模式：单实例 flock，拿不到说明已有实例在跑
+    let _lock = match acquire_single_instance() {
+        Some(f) => f,
+        None => return,
+    };
+    run_supervisor();
 }

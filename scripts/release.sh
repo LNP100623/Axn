@@ -93,6 +93,6 @@ python3 scripts/gh_release.py upload "$REPO" "$TAG" "$OUT"
 
 # ---------- 8. 管理界面已内置为模块 WebUI ----------
 # v1.7.0 起不再打包/发布 APK：管理界面为模块自带的 webroot 网页，
-# KernelSU 模块页「执行」按钮（action.sh）或 WebUI 按钮直接打开。
+# KernelSU 模块页「打开 / WebUI」按钮直接打开（v1.8.0 起移除 action.sh「执行」按钮）。
 
 say "全部完成"

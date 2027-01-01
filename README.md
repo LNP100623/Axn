@@ -13,14 +13,14 @@
 Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真实生效。同时获得：
 
 - **内存安全**：无缓冲区溢出 / 悬垂指针类隐患，守护进程长时间常驻更稳
-- **零依赖**：静态链接（`static-pie`），不挑 ROM 的 libc 版本
-- **单文件**：约 390 KB，无运行时、无解释器，直接执行
+- **零依赖**：静态链接（aarch64 musl），不挑 ROM 的 libc 版本
+- **单文件**：约 450 KB，无运行时、无解释器，直接执行
 - **易维护**：逻辑拆成可单测的解析模块，改动不再靠试
 
 
 ## 功能
 
-- **方向锁定**：前台命中已勾选游戏时锁定横屏方向，退出后零延迟恢复竖屏
+- **方向锁定**：前台命中已勾选游戏时锁定横屏方向，退出后约 1 秒内恢复竖屏
 - **强锁帧率**：通过 SurfaceFlinger 硬锁刷新率，跳过系统自动降帧；支持持续压制
 - **烫死机主不掉帧**：不看当前状态，按固定间隔无条件重压，压住温控降频
 - **持握感知**：横屏不再写死一侧，优先用 `device_orient` 传感器判断实际持握方向
@@ -29,9 +29,9 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 - **预置游戏**：内置 33 款热门游戏包名，开箱即用
 - **多用户支持**：同一游戏的不同分身（应用分身）可各自独立配置
 - **手动锁定**：写 `manual_lock` 可对所有应用恒锁指定方向
-- **常驻守护**：由 `lockd` 后台进程实现（Rust 编写、静态编译），不修改 boot 分区
-- **内置 WebUI 管理界面（无 APK）**：原管理 App 的 UI 与功能完整内置为模块 WebUI（`webroot/index.html`）；在 KernelSU 模块页点「执行」或 WebUI 按钮直接打开，无需安装任何 APK
-- **打开即检查更新（强制）**：进入 WebUI 后先对比 `update.json` 的最新版本，有新版本时不可跳过，必须「立即更新」并重启后才能继续使用
+- **常驻守护**：由 `lockd` 实现（Rust 编写、静态编译），内置看门狗 supervisor + worker 双进程，worker 挂了/卡死自动拉起，平时 0 轮询、`oom_score_adj=-1000`，不修改 boot 分区
+- **内置 WebUI 管理界面（无 APK）**：原管理 App 的 UI 与功能完整内置为模块 WebUI（`webroot/index.html`）；在 KernelSU 模块页点「打开 / WebUI」按钮直接打开（v1.8.0 起已移除「执行」按钮），无需安装任何 APK
+- **打开即检查更新（强制）+ 自动热重载**：进入 WebUI 后先对比 `update.json` 的最新版本，有新版本时不可跳过，必须「立即更新」；v1.9.0 起安装完成后自动热重载（`hot_reload.sh`），无需重启手机直接生效并刷新界面。直接刷 zip 也会被运行中的看门狗自动热重载
 - **任务栈判定**：锚定主屏最前台全屏任务，下拉状态栏 / 切小窗不会导致屏幕乱转
 - **退出后锁定开关**（可选）：开启后退出游戏自动打开控制中心「方向锁定」，手机不会随手一晃就转屏
 
@@ -55,9 +55,9 @@ Rust 版本从头实现，实测命令全部 `rc=0`，方向锁定与锁帧真�
 
 1. 从 [Releases](https://github.com/LNP100623/Axn/releases) 下载最新的 `HyperAxn_v*.zip`
 2. 在 KernelSU 或 Magisk 管理器中「从本地安装」选择该 zip
-3. 刷入后重启生效
+3. 刷入后自动热重载生效，无需重启（v1.9.1 起：新版 KernelSU 走原生热安装，旧版 KernelSU/Magisk 由 `customize.sh` 后台拉起 `hot_reload.sh`；模块被禁用或标记卸载时保持原流程，重启后生效）
 
-模块刷入后方向锁定即可工作；管理界面已内置为模块 WebUI，**无需安装 APK**（旧版刷入的 `com.Hyper.Axn` 会在刷入 v1.7.0 时自动卸载）。之后在 KernelSU 模块页点「执行」或「WebUI / 打开」按钮即可进入管理界面，界面与功能与原管理 App 一致。
+模块刷入后方向锁定即可工作；管理界面已内置为模块 WebUI，**无需安装 APK**（旧版刷入的 `com.Hyper.Axn` 会在刷入 v1.7.0 时自动卸载）。之后在 KernelSU 模块页点「打开 / WebUI」按钮即可进入管理界面，界面与功能与原管理 App 一致。
 
 ### 方式二：命令行
 
@@ -67,7 +67,7 @@ su -c "sh /path/to/install.sh /path/to/HyperAxn_v1.0.3.zip"
 
 ### 强制更新说明
 
-WebUI 每次打开都会检查模块根目录 `module.prop` 的 `updateJson`（即 GitHub 上的 `update.json`）：远端 `versionCode` 大于本机时，会弹出不可跳过的更新界面，必须点击「立即更新」——自动下载新版 zip 并调用 `ksud module install`（Magisk 回退 `magisk --install-module`）安装，重启手机后生效。更新检查并发尝试 raw.githubusercontent 与多个 jsDelivr 镜像，失败再用 root shell 的 curl / wget 兜底；只有在所有地址都连不上时才会给出「离线继续使用」。
+WebUI 每次打开都会检查模块根目录 `module.prop` 的 `updateJson`（即 GitHub 上的 `update.json`）：远端 `versionCode` 大于本机时，会弹出不可跳过的更新界面，必须点击「立即更新」——自动下载新版 zip 并调用 `ksud module install`（Magisk 回退 `magisk --install-module`）安装；v1.9.0 起安装完成后自动调用新版 `hot_reload.sh` 热重载，停旧 `lockd`、覆盖模块文件、拉起新 `lockd`，界面自动刷新，无需重启手机（热重载失败才退回重启生效）。更新检查并发尝试 raw.githubusercontent 与多个 jsDelivr 镜像，失败再用 root shell 的 curl / wget 兜底；只有在所有地址都连不上时才会给出「离线继续使用」。
 
 ## 支持的设备与系统
 
@@ -84,12 +84,11 @@ WebUI 每次打开都会检查模块根目录 `module.prop` 的 `updateJson`（�
 module/                  # 模块打包内容（会被整体打成 zip）
 ├── module.prop          # 模块信息与版本
 ├── customize.sh         # 刷入时执行：建数据目录、卸载旧版管理 App
-├── action.sh            # KernelSU 模块页「执行」按钮：直接拉起管理器 WebUIActivity 打开本模块 WebUI
 ├── webroot/             # 内置管理界面（原 App 同款 UI 与功能）
 │   ├── index.html       # WebUI 入口
 │   ├── style.css        # Miuix / HyperOS 风格样式
 │   └── app.js           # 页面逻辑 + root shell 调用 + 强制更新
-├── service.sh           # 开机自启：等 boot_completed，复位旋转，拉起 lockd
+├── service.sh           # 开机自启：等 boot_completed，复位旋转，拉起 lockd（含内置看门狗）
 ├── uninstall.sh         # 卸载：停 lockd，恢复系统旋转与刷新率
 ├── preset_games.conf    # 预置热门游戏列表
 ├── lockd                # 核心守护进程（Rust 编译产物，静态链接 aarch64 ELF）
@@ -112,7 +111,7 @@ scripts/
 | 数据目录 | `/data/adb/rotate_lock_right` |
 | 配置 | `/data/adb/rotate_lock_right/games.conf` |
 | 运行日志 | `/data/adb/rotate_lock_right/rotate.log` |
-| 管理界面 | `webroot/index.html`（KernelSU 模块页「执行」/ WebUI 打开） |
+| 管理界面 | `webroot/index.html`（KernelSU 模块页「打开 / WebUI」进入） |
 
 ## 配置格式
 
@@ -198,7 +197,7 @@ sh scripts/build.sh
 GH_TOKEN=xxx sh scripts/release.sh
 ```
 
-`scripts/build.sh` 会校验 `module.prop` 的版本号，并确认 `webroot/index.html`、`app.js`、`style.css`、`action.sh` 等必需文件齐全、`action.sh` 带可执行位且 `webroot/app.js` 通过 `node --check`。
+`scripts/build.sh` 会校验 `module.prop` 的版本号，并确认 `webroot/index.html`、`app.js`、`style.css`、`customize.sh`、`service.sh`、`uninstall.sh`、`lockd` 等必需文件齐全、脚本与二进制带可执行位且 `webroot/app.js` 通过 `node --check`。
 
 ## 更新日志
 

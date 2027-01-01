@@ -35,7 +35,7 @@ SYNC = ["module", "lockd-rs/src", "lockd-rs/tests", "scripts",
         "lockd-rs/Cargo.toml", "lockd-rs/Cargo.lock", ".gitignore"]
 # v1.7.0 起管理界面改为模块 WebUI：允许同步时删掉旧管理端文件
 ALLOW_DELETE_PREFIX = ("app/",)
-ALLOW_DELETE_FILES = {"module/manager.apk"}
+ALLOW_DELETE_FILES = {"module/manager.apk", "module/action.sh", "module/watch.sh"}
 SKIP_EXT = {".orig", ".bak", ".log"}
 SKIP_DIR = {"target", ".gradle", "build", "dist", "__pycache__"}
 

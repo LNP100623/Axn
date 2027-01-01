@@ -1,7 +1,7 @@
 id=axn_lock
 name=Hyper Axn
-version=v1.7.0
-versionCode=10700
+version=v1.9.1
+versionCode=10901
 author=李桑乂
-description=游戏方向满帧锁定：打开游戏自动锁定指定屏幕方向并锁满帧，退出立刻回竖屏。支持竖屏/横屏/反向竖屏/反向横屏四种方向，支持全局强锁帧率与「烫死机主不掉帧」模式。管理界面已内置为模块 WebUI（无 APK）：模块页点「执行」或 WebUI 按钮打开，界面/功能与原管理 App 一致；每次打开自动检测更新，有新版本时必须更新后才能使用。仅支持 HyperOS，其它系统未适配。
+description=游戏方向满帧锁定：进游戏自动锁方向并锁满帧，退出回竖屏；四种方向、全局强锁帧率、烫死机主不掉帧；内置 WebUI 管理、自动更新、看门狗守护、免重启热重载。
 updateJson=https://raw.githubusercontent.com/LNP100623/Axn/main/update.json

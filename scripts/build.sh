@@ -49,12 +49,12 @@ if [ -f "$MOD/lockd" ]; then
 fi
 
 # ---------- 检查必需文件 ----------
-for f in customize.sh action.sh service.sh uninstall.sh lockd webroot/index.html META-INF/com/google/android/update-binary; do
+for f in customize.sh service.sh uninstall.sh hot_reload.sh lockd webroot/index.html webroot/style.css META-INF/com/google/android/update-binary; do
     [ -f "$MOD/$f" ] || die "缺少必需文件：module/$f"
 done
 [ -x "$MOD/lockd" ] || { say "给 lockd 加执行位"; chmod 755 "$MOD/lockd"; }
 chmod 755 "$MOD/META-INF/com/google/android/update-binary" 2>/dev/null || true
-chmod 755 "$MOD/customize.sh" "$MOD/action.sh" "$MOD/service.sh" "$MOD/uninstall.sh" 2>/dev/null || true
+chmod 755 "$MOD/customize.sh" "$MOD/service.sh" "$MOD/uninstall.sh" "$MOD/hot_reload.sh" 2>/dev/null || true
 
 # ---------- 组装 zip ----------
 NAME="HyperAxn_v$VER.zip"

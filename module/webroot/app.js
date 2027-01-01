@@ -132,6 +132,7 @@
       installed: false,
       version: null,
       lockdRunning: false,
+      watchdogRunning: false,
       lockEnabled: false,
       keepOrientLock: false,
       debug: false,
@@ -501,6 +502,7 @@
       'echo ==INSTALLED==; test -d ' + MODULE_DIR + ' && echo yes; ' +
       "echo ==VERSION==; grep -m1 '^version=' " + P.MODULE_PROP + ' 2>/dev/null | cut -d= -f2; ' +
       'echo ==LOCKD==; pgrep -x lockd; ' +
+      'echo ==SUP==; pgrep -x lockd-sup; ' +
       "echo ==UPTIME==; ps -o etime= -p $(pgrep -x lockd 2>/dev/null) 2>/dev/null | tr -d ' '; " +
       'echo ==LOCK==; test -f ' + P.LOCK_ENABLED + ' && echo yes; ' +
       'echo ==KEEP==; test -f ' + P.KEEP_ORIENT_LOCK + ' && echo yes; ' +
@@ -508,9 +510,11 @@
       'echo ==FPS==; test ! -e ' + P.DEFAULT_FPS + ' || cat ' + P.DEFAULT_FPS + '; ' +
       'echo ==FORCE_FPS==; test ! -e ' + P.FORCE_FPS + ' || cat ' + P.FORCE_FPS + '; ' +
       'echo ==FPS_MODE==; test ! -e ' + P.FPS_MODE + ' || cat ' + P.FPS_MODE + '; ' +
-      "echo ==SUPPORTED==; dumpsys SurfaceFlinger 2>/dev/null | grep -o 'vsyncRate=[0-9.]*' | cut -d= -f2 | cut -d. -f1 | sort -rn -u; " +
+      // SurfaceFlinger 只 dump 一次：原来一次刷新要拉起 3 次全量 dumpsys SF。
+      'SF=$(dumpsys SurfaceFlinger 2>/dev/null); ' +
+      "echo ==SFACTIVE==; printf '%s\\n' \"$SF\" | grep -m1 -oE 'activeMode=\\{id=[0-9]+|activeModeId=[0-9]+'; " +
+      "echo ==SFMODES==; printf '%s\\n' \"$SF\" | grep -E 'vsyncRate=|refreshRate=' | head -40; " +
       "echo ==ROT==; dumpsys window displays 2>/dev/null | grep -m1 -o 'mCurrentRotation=ROTATION_[0-9]*'; " +
-      "echo ==RATE==; dumpsys SurfaceFlinger 2>/dev/null | grep -m1 -o 'vsyncRate=[0-9.]*'; " +
       "echo ==LOCKED==; tail -n 200 " + P.ROTATE_LOG + " 2>/dev/null | grep -aE 'locked:|unlocked' | tail -1; " +
       'echo ==GAMES==; test ! -e ' + P.GAMES_CONF + ' || cat ' + P.GAMES_CONF;
 
@@ -522,6 +526,7 @@
     st.installed = sec.INSTALLED === 'yes';
     st.version = (sec.VERSION && sec.VERSION.trim()) ? sec.VERSION.trim() : null;
     st.lockdRunning = !!(sec.LOCKD && sec.LOCKD.trim());
+    st.watchdogRunning = !!(sec.SUP && sec.SUP.trim());
     st.lockEnabled = sec.LOCK === 'yes';
     st.keepOrientLock = sec.KEEP === 'yes';
     st.debug = sec.DEBUG === 'yes';
@@ -531,12 +536,12 @@
     st.forceFps = ff === null ? 0 : ff;
     st.fpsDiehot = (sec.FPS_MODE || '').trim() === 'diehot';
 
+    var sfModes = parseSfModes((sec.SFMODES || '') + '\n' + (sec.SFACTIVE || ''));
     var sup = [];
     var supSeen = {};
-    var supLines = (sec.SUPPORTED || '').split('\n');
-    for (var i = 0; i < supLines.length; i++) {
-      var n = toIntOrNull(supLines[i].trim());
-      if (n !== null && !supSeen[n]) { supSeen[n] = true; sup.push(n); }
+    for (var i = 0; i < sfModes.length; i++) {
+      var f = Math.round(sfModes[i].rate);
+      if (f > 0 && !supSeen[f]) { supSeen[f] = true; sup.push(f); }
     }
     st.supportedFps = sup;
 
@@ -556,10 +561,11 @@
       rot = rot.split('=').slice(1).join('=').trim();
       if (rot) st.rotation = rot;
     }
-    var rate = (sec.RATE || '').trim();
-    if (rate.indexOf('=') >= 0) {
-      rate = rate.split('=').slice(1).join('=').trim();
-      if (rate) st.refreshRate = rate;
+    var activeId = parseSfActiveId(sec.SFACTIVE || '');
+    if (activeId !== null) {
+      for (var q = 0; q < sfModes.length; q++) {
+        if (sfModes[q].id === activeId) { st.refreshRate = String(sfModes[q].rate); break; }
+      }
     }
     var up = (sec.UPTIME || '').trim();
     st.lockdUptime = up || null;
@@ -581,6 +587,47 @@
     if (!isFinite(n)) return String(raw);
     if (n % 1 === 0) return Math.trunc(n) + ' Hz';
     return n.toFixed(1) + ' Hz';
+  }
+
+  // 解析 `dumpsys SurfaceFlinger` 的档位行，兼容两代格式：
+  //   Android 14+：{id=0, hwcId=0, ..., vsyncRate=120.00, ...}
+  //   Android 13 ：{id=0, hwcId=0, resolution=1080x2400, refreshRate=120.00, dpi=.., group=0}
+  // 旧版只认 vsyncRate=，在 Android 13（如 xaga）上整段解析为空。
+  function parseSfModes(text) {
+    var out = [];
+    var lines = String(text || '').split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i];
+      var rateKey = null;
+      if (l.indexOf('vsyncRate=') >= 0 && l.indexOf('id=') >= 0) rateKey = 'vsyncRate=';
+      else if (l.indexOf('refreshRate=') >= 0 && l.indexOf('hwcId=') >= 0) rateKey = 'refreshRate=';
+      if (!rateKey) continue;
+      var mi = l.match(/\bid=(\d+)/);
+      if (!mi) continue;
+      var rest = l.split(rateKey)[1] || '';
+      var mr = rest.match(/^\s*([0-9.]+)/);
+      if (!mr) continue;
+      var id = parseInt(mi[1], 10);
+      var rate = parseFloat(mr[1]);
+      if (isNaN(id) || !isFinite(rate)) continue;
+      var dup = false;
+      for (var k = 0; k < out.length; k++) if (out[k].id === id && out[k].rate === rate) { dup = true; break; }
+      if (!dup) out.push({ id: id, rate: rate });
+    }
+    out.sort(function (a, b) { return b.rate - a.rate; });
+    return out;
+  }
+
+  // 当前生效的 display mode id：
+  //   Android 14+：activeMode={id=N, ...}
+  //   Android 13 ：activeModeId=N
+  function parseSfActiveId(text) {
+    var lines = String(text || '').split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var m = lines[i].match(/activeMode=\{id=(\d+)/) || lines[i].match(/activeModeId=(\d+)/);
+      if (m) return parseInt(m[1], 10);
+    }
+    return null;
   }
 
   function shortPkg(pkg) {
@@ -659,6 +706,7 @@
     h += '<div class="card">';
     h += statusRow('模块', st.installed ? (st.version || '已安装') : '未安装');
     h += statusRow('守护进程', st.lockdRunning ? '运行中' : '已停止');
+    if (st.lockdRunning) h += statusRow('看门狗', st.watchdogRunning ? '运行中（挂了自动拉起）' : '未运行（旧版本）');
     if (st.lockdUptime) h += statusRow('已运行', st.lockdUptime);
     h += statusRow('当前锁定', st.lockedPkg ? shortPkg(st.lockedPkg) : '未锁定');
     h += statusRow('屏幕方向', rotationText(st.rotation));
@@ -683,7 +731,7 @@
       }
       h += '</div></div>';
       h += '<div class="card">' + toggleRow('烫死机主不掉帧',
-        st.fpsDiehot ? '不管温度与系统降频，每 1.5 秒无条件重压一次' : '正常：检测到被改低才压回来',
+        st.fpsDiehot ? '不管温度与系统降频，每 2 秒无条件重压一次' : '正常：检测到被改低才压回来',
         !!st.fpsDiehot, 'toggle-diehot') + '</div>';
     }
 
@@ -1209,7 +1257,9 @@
 
   async function restartLockdQuiet() {
     try {
-      await exec("pkill -x lockd; sleep 0.5; setsid '" + P.LOCKD + "' >/dev/null 2>&1 & sleep 0.2");
+      // v1.8.0：lockd 是 supervisor(lockd-sup) + worker(lockd) 双进程。
+      // 必须先杀 supervisor 再杀 worker，否则 supervisor 会把 worker 再拉起来。
+      await exec("pkill -x lockd-sup 2>/dev/null; pkill -x lockd 2>/dev/null; sleep 0.5; setsid '" + P.LOCKD + "' </dev/null >/dev/null 2>&1 & sleep 0.4; pgrep -x lockd >/dev/null 2>&1 || pgrep -x lockd-sup >/dev/null 2>&1");
     } catch (e) {}
   }
 
@@ -1387,14 +1437,21 @@
     if (rot.indexOf('mIgnoreOrientationRequest=null') >= 0) {
       out.push('说明：本机 set-ignore-orientation-request 不可用（HyperOS 常见），lockd 会自动跳过它，改走 compat 反横屏 + fixed-to-user-rotation，属正常。');
     }
+    if (rot.indexOf('mIgnoreOrientationRequest=true') >= 0) {
+      out.push('⚠ mIgnoreOrientationRequest=true：系统正把不匹配方向的界面塞进 letterbox（黑边/缩小），v1.8.0 起已改用 false 复位，出现这行说明仍在跑旧版 lockd。');
+    }
     if (settings.length > 0 && settings[0].trim() === '1' && pid) {
       out.push('说明：accelerometer_rotation=1（自动旋转开），若正在游戏中可能被系统跟着重力转。');
     }
     var sf = sec.SFMODE || '';
-    if (sf.trim()) {
-      var m = sf.match(/id=(\d+)/);
-      var id = m ? m[1] : '?';
-      out.push('当前 display mode id=' + id + '（0/1/2 通常对应 120/90/60Hz，具体看上面支持档位）。');
+    var sfId = parseSfActiveId(sf);
+    if (sfId !== null) {
+      var sfModes = parseSfModes(sec.SFRAW || '');
+      var rateTxt = '';
+      for (var di = 0; di < sfModes.length; di++) {
+        if (sfModes[di].id === sfId) { rateTxt = '（' + fmtRate(sfModes[di].rate) + '）'; break; }
+      }
+      out.push('当前 display mode id=' + sfId + rateTxt + '，支持档位见上（Android 13 的 dump 用 refreshRate=/activeModeId=，已兼容）。');
     }
     if (dev.romFamily === 'Xiaomi/HyperOS') {
       out.push('提示：HyperOS 上应用硬声明 LANDSCAPE 时，普通 user-rotation 锁不住，lockd 靠 compat OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE 翻转，该 compat 对已在运行的进程不生效，需重启游戏（lockd 启动时会预置）。');
@@ -1411,6 +1468,7 @@
       "echo ==VER==; grep -m1 '^version=' " + P.MODULE_PROP + ' 2>/dev/null | cut -d= -f2; ' +
       "echo ==VC==; grep -m1 '^versionCode=' " + P.MODULE_PROP + ' 2>/dev/null | cut -d= -f2; ' +
       'echo ==PID==; pgrep -x lockd; ' +
+      'echo ==SUP==; pgrep -x lockd-sup; ' +
       "echo ==UPTIME==; ps -o etime= -p $(pgrep -x lockd 2>/dev/null) 2>/dev/null | tr -d ' '; " +
       'echo ==FLAGS==; for f in ' + [P.LOCK_ENABLED, P.KEEP_ORIENT_LOCK, P.DEBUG_FLAG, P.AUTO_RESOLUTION, P.MANUAL_LOCK].join(' ') + '; do ' +
       "printf '%s=' \"$(basename $f)\"; test -e $f && (cat $f 2>/dev/null || echo yes) || echo no; done; " +
@@ -1421,9 +1479,12 @@
       'echo ==WMSET==; wm get-ignore-orientation-request; ' +
       'echo ==SETTINGS==; settings get system accelerometer_rotation; ' +
       'settings get system user_rotation; ' +
-      "echo ==SFMODE==; dumpsys SurfaceFlinger 2>/dev/null | grep -oE 'activeMode=\\{id=[0-9]+' | head -1; " +
-      "echo ==VSYNC==; dumpsys SurfaceFlinger 2>/dev/null | grep -oE 'vsyncRate=[0-9.]+' | cut -d= -f2 | sort -rnu; " +
-      "echo ==BACKDOOR==; dumpsys SurfaceFlinger 2>/dev/null | grep -A4 'Backdoor=' | head -6; " +
+      // SurfaceFlinger 只 dump 一次（原来 3 次），兼容 Android 13 的 refreshRate=/activeModeId=
+      'SF=$(dumpsys SurfaceFlinger 2>/dev/null); ' +
+      "echo ==SFMODE==; printf '%s\\n' \"$SF\" | grep -m1 -oE 'activeMode=\\{id=[0-9]+|activeModeId=[0-9]+'; " +
+      "echo ==VSYNC==; printf '%s\\n' \"$SF\" | grep -oE '(vsyncRate|refreshRate)=[0-9.]+' | cut -d= -f2 | sort -rnu; " +
+      "echo ==SFRAW==; printf '%s\\n' \"$SF\" | grep -A30 'displayModes=' | head -32; " +
+      "echo ==BACKDOOR==; printf '%s\\n' \"$SF\" | grep -A4 'Backdoor=' | head -6; " +
       "echo ==FG==; dumpsys activity activities 2>/dev/null | grep -oE '\\* Task\\{[^}]*visible=true[^}]*' | head -3; " +
       'echo ==GAMES==; cat ' + P.GAMES_CONF + ' 2>/dev/null; ' +
       "echo ==ERRLOG==; tail -n " + LOG_MAX_LINES + ' ' + P.ROTATE_LOG + " 2>/dev/null | grep -aE '失败|错误|rc=[1-9]|顶掉|未转|compat|error|fail' | tail -60; " +
@@ -1445,7 +1506,9 @@
     P_('');
     P_('===== 运行状态 =====');
     var pid = (sec.PID || '').trim();
+    var supPid = (sec.SUP || '').trim();
     P_('lockd：' + (pid ? ('运行中 (pid=' + pid + ', 已跑 ' + ((sec.UPTIME || '').trim()) + ')') : '未运行'));
+    P_('看门狗(lockd-sup)：' + (supPid ? ('运行中 (pid=' + supPid + ')') : '未运行（旧版或异常）'));
     P_('开关文件：');
     (sec.FLAGS || '').split('\n').forEach(function (l) { if (l.trim() !== '') P_('  ' + l); });
     P_('');
@@ -1458,6 +1521,11 @@
     P_('===== 帧率诊断 =====');
     P_('  activeMode: ' + ((sec.SFMODE || '').trim()));
     P_('  支持档位: ' + (sec.VSYNC || '').split('\n').filter(function (l) { return l.trim() !== ''; }).join(' / '));
+    var sfRaw = (sec.SFRAW || '').split('\n').filter(function (l) { return l.trim() !== ''; });
+    if (sfRaw.length > 0) {
+      P_('  SF 档位原始输出:');
+      sfRaw.forEach(function (l) { P_('    ' + l.trim()); });
+    }
     P_('  per-UID 覆盖(Backdoor):');
     (sec.BACKDOOR || '').split('\n').forEach(function (l) { if (l.trim() !== '') P_('    ' + l); });
     P_('');
@@ -1511,7 +1579,7 @@
     if (!card || !wrap) return;
     var busy = S.uninstalling;
     var h = '<div class="dialog-title">卸载模块？</div>' +
-      '<div class="dialog-text">将停止方向锁定、恢复系统旋转与刷新率设置，删除 games.conf 等全部配置并移除模块目录。此操作不可撤销，完成后需重启手机才能彻底移除模块。</div>';
+      '<div class="dialog-text">将立即停止守护进程（含看门狗）、恢复系统旋转设置，并彻底删除模块目录、全部配置与更新缓存。此操作不可撤销，删除后无需重启即生效。</div>';
     if (!busy) h += '<div class="dialog-count" id="uninstallCountdown">' + uninstallRemain + ' 秒后自动取消</div>';
     h += '<div class="dialog-actions">' +
       '<button class="text-btn" data-action="uninstall-dismiss"' + (busy ? ' disabled' : '') + '>取消</button>' +
@@ -1548,28 +1616,42 @@
     S.uninstalling = true;
     renderUninstallDialog();
     showMessage('正在卸载模块…');
+    // v1.7.0 的 bug：数组里 `MOD=xxx` 与后面命令用空格拼成一行，
+    // sh 里前缀赋值只对紧跟的那一条命令生效，后面的 $MOD / $DATA 全是空，
+    // 于是 `rm -rf $MOD` 变成 `rm -rf`，什么都没删，永远报「卸载失败」。
+    // 这里改为每个赋值单独 `;` 结尾，并在 `cd /` 之后执行，确保 cwd 不在被删目录里。
     var script = [
-      'MOD=' + MODULE_DIR,
-      'DATA=' + DATA_DIR,
-      'touch $MOD/remove 2>/dev/null;',
-      'for p in $(pidof lockd); do kill -9 $p 2>/dev/null; done;',
-      'sleep 0.5;',
-      'if [ -f $MOD/uninstall.sh ]; then sh $MOD/uninstall.sh >/dev/null 2>&1; fi;',
+      'MOD=' + MODULE_DIR + ';',
+      'DATA=' + DATA_DIR + ';',
+      'cd /;',
+      // 1) 停守护：先 supervisor 再 worker（反了 supervisor 会把 worker 重新拉起来）
+      'pkill -x lockd-sup 2>/dev/null;',
+      'if [ -f "$MOD/watchdog.pid" ]; then kill -9 "$(cat "$MOD/watchdog.pid" 2>/dev/null)" 2>/dev/null; rm -f "$MOD/watchdog.pid"; fi;',
+      'for p in $(pidof lockd); do kill -9 "$p" 2>/dev/null; done;',
+      'pkill -x lockd-sup 2>/dev/null;',
+      'pkill -x lockd 2>/dev/null;',
+      'sleep 0.4;',
+      // 2) 模块自带 uninstall.sh：恢复方向/自动旋转、关掉 compat 覆盖、删数据目录
+      'if [ -f "$MOD/uninstall.sh" ]; then sh "$MOD/uninstall.sh" >/dev/null 2>&1; fi;',
+      // 3) 兜底复位系统设置
+      'wm fixed-to-user-rotation default 2>/dev/null;',
       'wm set-ignore-orientation-request false 2>/dev/null;',
       'settings put system accelerometer_rotation 1 2>/dev/null;',
       'settings put system user_rotation 0 2>/dev/null;',
-      'rm -rf $DATA 2>/dev/null;',
-      'rm -rf $MOD 2>/dev/null;',
-      'echo __DONE__'
+      // 4) 彻底删除：模块目录、待生效更新目录、数据目录、更新包缓存、旧看门狗日志
+      'for i in 1 2 3; do rm -rf "$MOD" "$DATA" /data/adb/modules_update/axn_lock /data/local/tmp/hyperaxn_update.zip /data/local/tmp/axn_hot_reload.sh "$MOD/watchdog.log" 2>/dev/null; [ ! -d "$MOD" ] && [ ! -d "$DATA" ] && break; sleep 0.3; done;',
+      // 5) 还删不掉（极少见）→ 用 KernelSU 卸载标记兜底，重启后管理器也会清掉
+      'if [ -d "$MOD" ] || [ -d "$DATA" ]; then for k in /data/adb/ksu/bin/ksud /data/adb/ksud/bin/ksud; do [ -x "$k" ] && "$k" module uninstall axn_lock >/dev/null 2>&1 && break; done; touch "$MOD/remove" 2>/dev/null; fi;',
+      'if [ ! -d "$MOD" ] && [ ! -d "$DATA" ]; then echo __GONE__; else echo __LEFT__; fi'
     ].join(' ');
     var ok = false;
-    try {
-      var r = await exec(script);
-      if (r.errno === 0 && r.stdout.indexOf('__DONE__') >= 0) {
-        var chk = await exec('test ! -d ' + MODULE_DIR + ' && echo gone');
-        ok = chk.stdout.trim() === 'gone';
-      }
-    } catch (e) {}
+    var r = { errno: 1, stdout: '' };
+    try { r = await exec(script); } catch (e) {}
+    if (r && r.stdout && r.stdout.indexOf('__GONE__') >= 0) {
+      var chk = { stdout: '' };
+      try { chk = await exec('test ! -d ' + MODULE_DIR + ' && test ! -d ' + DATA_DIR + ' && echo gone'); } catch (e) {}
+      ok = chk.stdout.trim() === 'gone';
+    }
     S.uninstalling = false;
     if (!ok) {
       renderUninstallDialog();
@@ -1579,8 +1661,7 @@
     var wrap = document.getElementById('uninstallWrap');
     if (wrap) wrap.hidden = true;
     if (uninstallTimer) { clearInterval(uninstallTimer); uninstallTimer = null; }
-    S.uninstalling = false;
-    showMessage('模块已卸载，界面即将退出');
+    showMessage('模块已彻底卸载，界面即将退出');
     setTimeout(function () { exitWebUi(); }, 1200);
   }
 
@@ -1656,6 +1737,13 @@
     } else if (U.phase === 'installing') {
       h = '<div class="gate-spinner"></div><div class="gate-title">正在安装模块…</div>' +
         '<div class="gate-text">' + esc(U.info && U.info.version ? U.info.version : '') + '</div>';
+    } else if (U.phase === 'reloading') {
+      h = '<div class="gate-spinner"></div><div class="gate-title">正在热重载…</div>' +
+        '<div class="gate-text">' + esc(U.info && U.info.version ? U.info.version : '') + ' 直接生效，无需重启手机</div>';
+    } else if (U.phase === 'reloaded') {
+      h = '<div class="gate-title">热重载完成</div>' +
+        '<div class="gate-text">' + esc(U.info && U.info.version ? U.info.version : '') + ' 已生效，无需重启，正在刷新界面…</div>' +
+        '<button class="gate-btn" data-action="update-reloadpage">立即刷新界面</button>';
     } else if (U.phase === 'installed') {
       h = '<div class="gate-title">更新已安装</div>' +
         '<div class="gate-text">' + esc(U.info && U.info.version ? U.info.version : '') + ' 已安装完成，重启手机后生效。</div>' +
@@ -1752,6 +1840,25 @@
       var localVer = props.version || '';
       var localCode = toIntOrNull(props.versionCode);
       if (localCode === null) localCode = parseVersionCode(localVer);
+      // 之前刷入但还没重启的更新包（modules_update 里版本更高）：自动热重载，不等重启
+      var pending0 = await readPropFile('/data/adb/modules_update/axn_lock/module.prop');
+      var pending0Code = toIntOrNull(pending0.versionCode);
+      if (pending0Code === null && pending0.version) pending0Code = parseVersionCode(pending0.version);
+      if (pending0Code !== null && localCode !== null && pending0Code > localCode) {
+        U.info = { version: pending0.version || '' };
+        U.localVer = localVer;
+        U.localCode = localCode;
+        U.phase = 'reloading';
+        renderGate();
+        var hot0 = await hotReloadPending();
+        if (hot0) {
+          U.phase = 'reloaded';
+          renderGate();
+          setTimeout(function () { try { location.reload(); } catch (e) { exitWebUi(); } }, 1000);
+          return;
+        }
+        // 热重载失败：继续走正常检查，通常会落到「已安装，重启后生效」
+      }
       var urls = updateUrlList(props.updateJson || DEFAULT_UPDATE_URL);
       var remote = await fetchUpdateJson(urls);
       var remoteCode = toIntOrNull(remote.versionCode);
@@ -1816,6 +1923,31 @@
     ].join(' ');
   }
 
+  var HOT_SCRIPT = '/data/adb/modules_update/axn_lock/hot_reload.sh';
+
+  // 热重载：把刚装进 modules_update 的新版模块直接应用到运行中的模块目录并重启 lockd，
+  // 不需要重启手机。脚本会把自己复制到 /data/local/tmp 再执行（要覆盖的目录里就有它自己）。
+  // 新版 KernelSU 的「原生热安装」会在 ksud 安装时自己换好目录并跑完脚本，
+  // 这时 modules_update 里已经没有脚本了 —— 检查 live 模块版本是否已到位即可。
+  async function hotReloadPending() {
+    try {
+      var chk = await exec('test -f ' + HOT_SCRIPT + ' && echo __HAS__ || echo __NO__');
+      var hasPending = ((chk && chk.stdout) || '').indexOf('__HAS__') >= 0;
+      if (!hasPending) {
+        var props = await readPropFile('/data/adb/modules/axn_lock/module.prop');
+        var code = toIntOrNull(props.versionCode);
+        if (code === null) code = parseVersionCode(props.version);
+        var want = U.info ? toIntOrNull(U.info.versionCode) : null;
+        if (want === null && U.info) want = parseVersionCode(U.info.version);
+        return code !== null && want !== null && code >= want;
+      }
+      var r = await exec('sh ' + HOT_SCRIPT + ' 2>&1');
+      return !!(r && r.stdout && r.stdout.indexOf('__HOT_OK__') >= 0);
+    } catch (e) {
+      return false;
+    }
+  }
+
   async function doUpdate() {
     var info = U.info;
     if (!info) return;
@@ -1860,8 +1992,18 @@
     }
     var out2 = r2.stdout || '';
     if (out2.indexOf('__INSTALL_OK__') >= 0) {
-      U.phase = 'installed';
       U.error = '';
+      // v1.9.0 起：装完直接热重载生效，不用重启手机；失败再退回「重启后生效」
+      U.phase = 'reloading';
+      renderGate();
+      var hotOk = await hotReloadPending();
+      if (hotOk) {
+        U.phase = 'reloaded';
+        renderGate();
+        setTimeout(function () { try { location.reload(); } catch (e) { exitWebUi(); } }, 1500);
+        return;
+      }
+      U.phase = 'installed';
       renderGate();
       return;
     }
@@ -2052,6 +2194,7 @@
       else if (act === 'open-link') openLink(el.getAttribute('data-url'));
       else if (act === 'update-start') doUpdate();
       else if (act === 'update-reboot') rebootPhone();
+      else if (act === 'update-reloadpage') { try { location.reload(); } catch (e) { exitWebUi(); } }
       else if (act === 'update-recheck') {
         U.phase = 'checking';
         U.error = '';

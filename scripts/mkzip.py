@@ -13,9 +13,8 @@ import zipfile
 # 需要可执行权限的文件
 EXEC = {
     "customize.sh",
-    "action.sh",
+    "hot_reload.sh",
     "service.sh",
-    "watch.sh",
     "uninstall.sh",
     "lockd",
     "META-INF/com/google/android/update-binary",
