@@ -51,15 +51,7 @@ jobs:
           p = Path('CHANGELOG.md')
           s = p.read_text(encoding='utf-8')
           marker = '- 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配\n\n'
-          entry = '''## v1.10.1（2027-01-02）
-
-#### 修 WebUI 在线更新报 `sh: <stdin>[5]: syntax error: unexpected 'then'`
-
-- `buildDownloadScript` / `buildInstallScript` / 卸载脚本原来把多行 shell 用空格 `join(' ')` 拼成一行，带 `if ...; then` 的语句变成 `... DL=0 if command ...; then`，被 sh 判定语法错误导致「更新失败」。改为按换行 `join('\\n')` 拼接，下载与安装脚本均通过 `sh -n` 语法校验。
-- 旧版本（≤v1.10.0）的 WebUI 已经内置了这段坏脚本，在线更新无法自举修复：需要先在 KernelSU/Magisk 模块页手动安装一次 v1.10.1 的 zip（自带热重载，会直接生效）；之后 WebUI 内的「立即更新」即可正常下载、安装并热重载。
-- `module.prop` 版本升至 `v1.10.1`（versionCode 11001），`lockd` 版本串与 `update.json` 同步。
-
-'''
+          entry = "## v1.10.1（2027-01-02）\n\n#### 修 WebUI 在线更新报 sh: <stdin>[5]: syntax error: unexpected 'then'\n\n- 下载/安装/卸载脚本原来把多行 shell 用空格拼接成一行，if ...; then 被合并成非法语法导致更新失败；现在按换行拼接，并通过 sh -n 语法校验。\n- 旧版 WebUI 已内置坏脚本，在线更新无法自举：需先在 KernelSU/Magisk 模块页手动安装一次 v1.10.1 的 zip（自带热重载直接生效）；之后 WebUI 内「立即更新」即可正常下载、安装并热重载。\n- module.prop 升至 v1.10.1（versionCode 11001），lockd 版本串与 update.json 同步。\n\n"
           if '## v1.10.1' not in s:
               assert marker in s
               s = s.replace(marker, marker + entry, 1)
