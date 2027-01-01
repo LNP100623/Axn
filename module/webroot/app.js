@@ -1669,7 +1669,7 @@
       // 5) 还删不掉（极少见）→ 用 KernelSU 卸载标记兜底，重启后管理器也会清掉
       'if [ -d "$MOD" ] || [ -d "$DATA" ]; then for k in /data/adb/ksu/bin/ksud /data/adb/ksud/bin/ksud; do [ -x "$k" ] && "$k" module uninstall axn_lock >/dev/null 2>&1 && break; done; touch "$MOD/remove" 2>/dev/null; fi;',
       'if [ ! -d "$MOD" ] && [ ! -d "$DATA" ]; then echo __GONE__; else echo __LEFT__; fi'
-    ].join(' ');
+    ].join('\n');
     var ok = false;
     var r = { errno: 1, stdout: '' };
     try { r = await exec(script); } catch (e) {}
@@ -1927,7 +1927,7 @@
       'if [ "$DL" != 1 ] || [ ! -s "$TMP" ]; then echo __DL_FAIL__; exit 11; fi;',
       'if command -v unzip >/dev/null 2>&1; then if ! unzip -l "$TMP" 2>/dev/null | grep -q "module.prop"; then echo __BAD_ZIP__; exit 12; fi; fi;',
       'echo __DL_OK__'
-    ].join(' ');
+    ].join('\n');
   }
 
   function buildInstallScript() {
@@ -1946,7 +1946,7 @@
       'if [ $RC -ne 0 ] || echo "$OUT" | grep -q "^- Error"; then echo __INSTALL_FAIL__; exit 13; fi;',
       'rm -f "$TMP";',
       'echo __INSTALL_OK__'
-    ].join(' ');
+    ].join('\n');
   }
 
   var HOT_SCRIPT = '/data/adb/modules_update/axn_lock/hot_reload.sh';

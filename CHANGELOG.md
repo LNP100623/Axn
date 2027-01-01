@@ -4,6 +4,14 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.10.1（2027-01-02）
+
+#### 修 WebUI 在线更新报 sh: <stdin>[5]: syntax error: unexpected 'then'
+
+- 下载/安装/卸载脚本原来把多行 shell 用空格拼接成一行，if ...; then 被合并成非法语法导致更新失败；现在按换行拼接，并通过 sh -n 语法校验。
+- 旧版 WebUI 已内置坏脚本，在线更新无法自举：需先在 KernelSU/Magisk 模块页手动安装一次 v1.10.1 的 zip（自带热重载直接生效）；之后 WebUI 内「立即更新」即可正常下载、安装并热重载。
+- module.prop 升至 v1.10.1（versionCode 11001），lockd 版本串与 update.json 同步。
+
 ## v1.10.0（2027-01-02）
 
 #### 强制锁帧重做 + 小米云控压制 + 打游戏轻量化，修开着散热器仍掉帧
