@@ -19,30 +19,12 @@ concurrency:
   group: release-main
   cancel-in-progress: false
 
-env:
-  BOOTSTRAP_URL: "https://aka.doubaocdn.com/s/lEbzxnEkAz"
-  BOOTSTRAP_SHA256: "faa6281ff778c81159d5a96f5bf789176b5d5bf1b8ad416334e714fc6c0fff25"
-
 jobs:
   build-release:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Bootstrap source from release bundle (first run only)
-        run: |
-          set -euo pipefail
-          if [ -f module/hot_reload.sh ] && grep -q '^version=v1\.9\.1' module/module.prop; then
-            echo "source already present, skip bootstrap"
-            exit 0
-          fi
-          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/axn_src.tar.gz "$BOOTSTRAP_URL"
-          echo "$BOOTSTRAP_SHA256  /tmp/axn_src.tar.gz" | sha256sum -c -
-          rm -rf /tmp/axn_src && mkdir -p /tmp/axn_src
-          tar -xzf /tmp/axn_src.tar.gz -C /tmp/axn_src
-          rsync -a --delete --exclude='.git' --exclude='.github' /tmp/axn_src/axn_src/ ./
-          echo "bootstrap applied"
 
       - name: Ensure Rust toolchain
         run: |
@@ -74,13 +56,14 @@ jobs:
       - name: Commit source and lockd
         run: |
           set -euo pipefail
+          VER=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -n1)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then
             echo "no source changes"
           else
-            git commit -m "release: v1.9.1 source and rebuilt lockd"
+            git commit -m "release: v${VER} source and rebuilt lockd"
             git push
           fi
 
@@ -121,6 +104,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "update.json already synced"
           else
-            git commit -m "chore: update.json v1.9.1"
+            git commit -m "chore: update.json v$VER"
             git push
           fi
