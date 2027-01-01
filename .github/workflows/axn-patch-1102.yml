@@ -1,0 +1,55 @@
+name: axn-patch-1102
+on:
+  push:
+    paths:
+      - '.github/workflows/axn-patch-1102.yml'
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Patch, build and release v1.10.2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo 'H4sIAHUAOGsC/8VXbW/TVhT+7l9xCBJORF6aftimljAxhACJwV5U9mFM5Da+abw6tmU77SpUKbBBG0rabox2QGErJagSKxQKpUBL/wuN7eQTf2Hn2k7ivNEikGaprX3vOc95uc+55zStKVlQiZGRxEEQs6qiGfANfnKcQNOgUTXINsOgSEIYZDoa6uMAHxUSjpizG3KWdFxSoxolwnmD/mIEqZxSBFEeSvA5Ix35gneliK5TNIFwIMqgh6GB/2PfZz0/uVJqdFQTDeoC6QiqSiRFgzUnwhAPhaHdAEdU5hifVYScRGOjdFBTFCOGq9GfdZ5j0eB7GAIAI0SDIZKl+rc5mqMsGkyEqFO0pSvSCA2G+s/Jgb2LumIjVNNFRT6aoanhr3L6GAqniaRThhVqsg+QgYPo6iFBHIGUhGlJnAsMaUpOjRiiIdFzgcPm5fXy67lDMZQ4zNe92YOidfuZNbfaUOyilCKagNJNa5oyiu9iapgMMigQiEEiJGVgUEyDxRXBA4h4gaI6DwddC9ACj1CRLBHlVhNGw8+lvPV8Cl21C5PWwr+ew93wjIiey2aJNsZSM/O7Pb1a1zRXr5ibr8zJ9fLGVGVry3xUqCxdthbyroD5ct3+daU6UcQt10YHS7pK5LopSZSHI8x/ouFvtPc2/+pQjIkcbgLA3HbN7i5n2cwGoo/JKUjnZCfT4OR5QMXkI7nggmvD0MbgQmA38SyRc0SqK7mfSMN9+9zXfj+Y34lAALxnIKpmiM6IzpMRIkqMCnw/V9vWqCxQ7bjjm3/VyGly7Xuca4OSFbmB0o4xDilipDIQpOh7u7YT4vk0ekOFOspAlOL5aLgfpHDgANAoFqlOhhDiy8YH9AFvzf9jrd2obN+1pktudVgLRfPqonlz+X0+cewHM/Px6RHT0Dia+ipALAaVR2/srUfVxedWYcq8uryTv9ZSFzv54rvNW1bhjTnpUd5cfWJjFNMlP+t38hdd4vv57jNFRologKDUeNVwbvyTnWJzoHpGGf3aPYQgb754av31uF6UGBfWHwQlJUWks1TDE+OBrdQX8Nj40HvY0TmlTTZbEmnef1J5VsJcOpY/hjOhD2H+/8vd1rYDQLEhOdnDex0SCfRQUakcYZceHwL2fgpfg1SKDlHjiGFo4mAOgXmnF+Q0iUVfuzjbsXIOvSK6QTQD4Xx8cztY4BN6wXWDamtUvJ8jTHRfa6turssOjdzQcrTfJ9LMtJUlc2G5hW9v8w/4kF/Ff1EzuFDUyFA5WL/I2WXffYaA8TDsWbRDeY9zH35mLoMcCtWmKvdPVNUUlQ8D7/mQGIlH4z3RePtSLx/ag/5RRaCJeLynJ95psY6Bt8OwENH0mK6lYmy6iGo6U0gpsm7A2WPffX/yzOk+OKAbrLQCnlOB/l1lelEmxNXHWi8lODYy7nC7z7beXMvX0uBMt1yXOZb3J6uWpMZuPQ1e6B1H3YarR08cOX382Kkzx6NZYU++Upm1/wSrxf37wXPg3eZkb0/v55GeeKQHPwoctx8fX3eaWzXv3e3Sna75BzJ/a3IvLI6LwA90cOBkJzhHAt5e+QPakc3LJXNmCW9s+9JLc+K1OTttP5wyi2tM8u9SZXvBfvjYFX63ebtlKCyjVvcm2XE6xEDKG0VrZrb85nblxVple6KaL1QXXzLwtvZlTc65DrttxZpft/9cRl37/ivrzqI5U6w+mLRfX7fuLniwhevW3Iq5dd0sFO0b16p37u3kL2Fiytt37Bs3zdnH2PwZyK3f/Kmrzi/bDy6iA+50ULNYRFvmLMLmzdK8uxhzI4y58cXqQVnPL9rLU66tpK/4kuB1xeJEZWINkh4PkkgEX/mBw0HkAwaRdKqvplfeeFremIakr1KSgD5ZKyVmjN0cHI7rw5RVGV8nWryVaHytdjzh9xWOK8LqgTH4INS+O/87qGqibAR5lY0OlJXGf96c56ztDgAA' | base64 -d | gunzip > /tmp/patch_1102.py
+          python3 /tmp/patch_1102.py
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-unknown-linux-musl
+          cd lockd-rs
+          RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C opt-level=s -C lto -C codegen-units=1 -C panic=abort -C strip=symbols" cargo build --release --locked --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/lockd ../module/lockd
+          chmod 755 ../module/lockd
+          cd ..
+          sh scripts/build.sh
+          python3 scripts/checkzip.py dist/HyperAxn_v1.10.2.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "release: v1.10.2 设置页新增检测新版本并强制更新"
+          git push
+          python3 scripts/note.py 1.10.2 > /tmp/release-notes.md
+          gh release create v1.10.2 dist/HyperAxn_v1.10.2.zip --title "Hyper Axn v1.10.2" --notes-file /tmp/release-notes.md
+          python3 - <<'PY'
+          import json, re
+          prop = open('module/module.prop', encoding='utf-8').read()
+          ver = re.search(r'^version=v?(\S+)', prop, re.M).group(1)
+          code = int(re.search(r'^versionCode=(\d+)', prop, re.M).group(1))
+          data = {"version": "v" + ver, "versionCode": code, "zipUrl": "https://github.com/LNP100623/Axn/releases/download/v" + ver + "/HyperAxn_v" + ver + ".zip", "changelog": "https://raw.githubusercontent.com/LNP100623/Axn/main/CHANGELOG.md"}
+          open('update.json', 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+          PY
+          git add update.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync update.json v1.10.2"
+            git push
+          fi
+          git rm .github/workflows/axn-patch-1102.yml
+          git commit -m "chore: remove temporary patch workflow"
+          git push
