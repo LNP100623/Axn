@@ -1,0 +1,157 @@
+name: Patch v1.10.1
+
+on:
+  push:
+    paths:
+      - '.github/workflows/axn-patch-1101.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply v1.10.1 patch
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('module/webroot/app.js')
+          s = p.read_text(encoding='utf-8')
+          pairs = [
+              ("'echo __DL_OK__'\n    ].join(' ');", "'echo __DL_OK__'\n    ].join('\\n');"),
+              ("'echo __INSTALL_OK__'\n    ].join(' ');", "'echo __INSTALL_OK__'\n    ].join('\\n');"),
+              ("'if [ ! -d \"$MOD\" ] && [ ! -d \"$DATA\" ]; then echo __GONE__; else echo __LEFT__; fi'\n    ].join(' ');", "'if [ ! -d \"$MOD\" ] && [ ! -d \"$DATA\" ]; then echo __GONE__; else echo __LEFT__; fi'\n    ].join('\\n');"),
+          ]
+          for old, new in pairs:
+              assert old in s, old[:60]
+              s = s.replace(old, new, 1)
+          p.write_text(s, encoding='utf-8')
+
+          p = Path('module/module.prop')
+          s = p.read_text(encoding='utf-8')
+          s = s.replace('version=v1.10.0', 'version=v1.10.1').replace('versionCode=11000', 'versionCode=11001')
+          p.write_text(s, encoding='utf-8')
+
+          p = Path('lockd-rs/src/main.rs')
+          s = p.read_text(encoding='utf-8')
+          assert 'const VERSION: &str = "v1.10.0";' in s
+          s = s.replace('const VERSION: &str = "v1.10.0";', 'const VERSION: &str = "v1.10.1";')
+          p.write_text(s, encoding='utf-8')
+
+          p = Path('update.json')
+          s = p.read_text(encoding='utf-8')
+          s = s.replace('v1.10.0', 'v1.10.1').replace('11000', '11001')
+          p.write_text(s, encoding='utf-8')
+
+          p = Path('CHANGELOG.md')
+          s = p.read_text(encoding='utf-8')
+          marker = '- 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配\n\n'
+          entry = '''## v1.10.1（2027-01-02）
+
+#### 修 WebUI 在线更新报 `sh: <stdin>[5]: syntax error: unexpected 'then'`
+
+- `buildDownloadScript` / `buildInstallScript` / 卸载脚本原来把多行 shell 用空格 `join(' ')` 拼成一行，带 `if ...; then` 的语句变成 `... DL=0 if command ...; then`，被 sh 判定语法错误导致「更新失败」。改为按换行 `join('\\n')` 拼接，下载与安装脚本均通过 `sh -n` 语法校验。
+- 旧版本（≤v1.10.0）的 WebUI 已经内置了这段坏脚本，在线更新无法自举修复：需要先在 KernelSU/Magisk 模块页手动安装一次 v1.10.1 的 zip（自带热重载，会直接生效）；之后 WebUI 内的「立即更新」即可正常下载、安装并热重载。
+- `module.prop` 版本升至 `v1.10.1`（versionCode 11001），`lockd` 版本串与 `update.json` 同步。
+
+'''
+          if '## v1.10.1' not in s:
+              assert marker in s
+              s = s.replace(marker, marker + entry, 1)
+              p.write_text(s, encoding='utf-8')
+          PY
+          if command -v node >/dev/null 2>&1; then node --check module/webroot/app.js; fi
+
+      - name: Ensure Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Build lockd (aarch64 static musl)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd lockd-rs
+          RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C opt-level=s -C lto -C codegen-units=1 -C panic=abort -C strip=symbols" \
+            cargo build --release --locked --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/lockd ../module/lockd
+          chmod 755 ../module/lockd
+
+      - name: Package module zip
+        run: |
+          set -euo pipefail
+          sh scripts/build.sh
+          VER=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -n1)
+          python3 scripts/checkzip.py "dist/HyperAxn_v${VER}.zip"
+
+      - name: Commit source and lockd
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no source changes"
+          else
+            git commit -m "release: v1.10.1 fix WebUI update shell script"
+            git push
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -n1)
+          TAG="v$VER"
+          ZIP="dist/HyperAxn_${TAG}.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "HyperAxn_${TAG}.zip"; then
+              gh release upload "$TAG" "$ZIP"
+            fi
+          else
+            python3 scripts/note.py "$VER" > /tmp/release-notes.md
+            gh release create "$TAG" "$ZIP" --title "Hyper Axn $TAG" --notes-file /tmp/release-notes.md
+          fi
+
+      - name: Sync update.json
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re
+          prop = open('module/module.prop', encoding='utf-8').read()
+          ver = re.search(r'^version=v?(\S+)', prop, re.M).group(1)
+          code = int(re.search(r'^versionCode=(\d+)', prop, re.M).group(1))
+          data = {
+              "version": "v" + ver,
+              "versionCode": code,
+              "zipUrl": f"https://github.com/LNP100623/Axn/releases/download/v{ver}/HyperAxn_v{ver}.zip",
+              "changelog": "https://raw.githubusercontent.com/LNP100623/Axn/main/CHANGELOG.md",
+          }
+          open('update.json', 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+          PY
+          git add update.json
+          if git diff --cached --quiet; then
+            echo "update.json already synced"
+          else
+            git commit -m "chore: update.json v1.10.1"
+            git push
+          fi
+
+      - name: Remove temporary workflows
+        run: |
+          set -euo pipefail
+          git rm .github/workflows/axn-patch-1101.yml
+          if [ -f .github/workflows/axn-sync-1101.yml ]; then git rm .github/workflows/axn-sync-1101.yml; fi
+          git commit -m "chore: remove temporary v1.10.1 workflows"
+          git push
