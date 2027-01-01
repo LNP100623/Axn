@@ -173,6 +173,7 @@
   var uninstallTimer = null;
   var snackTimer = null;
   var gamesQueue = Promise.resolve();
+  var versionCheckBusy = false;
 
   var U = {
     phase: 'checking',
@@ -1145,6 +1146,12 @@
     h += '<div class="group-title">底部导航栏</div>';
     h += '<div class="card">' + toggleRow('低栏毛玻璃', a.barBlur ? '实时采样背后内容做玻璃模糊' : '关闭后改用主题实色填充', !!a.barBlur, 'toggle-bar-blur') + '</div>';
 
+    h += '<div class="group-title">更新</div>';
+    h += '<div class="card"><div class="row clickable" data-action="check-new-version">' +
+      '<div class="row-main"><div class="t-title">检测新版本</div>' +
+      '<div class="t-summary">发现新版本将强制下载安装最新版并热重载</div></div>' +
+      '<span class="link-row-arrow">›</span></div></div>';
+
     h += '<div class="group-title">其他</div>';
     h += '<div class="card"><div class="row clickable" data-action="open-about">' +
       '<div class="row-main"><div class="t-title">关于</div><div class="t-summary">作者、反馈渠道与技术信息</div></div>' +
@@ -1859,7 +1866,8 @@
     throw new Error('无法连接更新服务器，请检查网络');
   }
 
-  async function checkUpdate() {
+  async function checkUpdate(manual) {
+    manual = !!manual;
     try {
       var props = S.moduleProps || await readModuleProp();
       S.moduleProps = props;
@@ -1903,11 +1911,20 @@
         }
         U.phase = 'available';
         renderGate();
+        if (manual) {
+          // 设置页手动「检测新版本」：找到新版就直接强制下载、安装并热重载
+          await doUpdate();
+        }
         return;
       }
       U.phase = 'none';
       renderGate();
+      if (manual) showMessage('已是最新版本' + (localVer ? ' ' + localVer : ''));
     } catch (e) {
+      if (manual) {
+        showMessage('检测新版本失败：' + ((e && e.message) ? e.message : '无法连接更新服务器'));
+        return;
+      }
       U.phase = 'check_failed';
       U.error = (e && e.message) ? e.message : '无法连接更新服务器';
       renderGate();
@@ -2219,6 +2236,13 @@
       else if (act === 'uninstall-dismiss') closeUninstallDialog();
       else if (act === 'uninstall-confirm') doUninstall();
       else if (act === 'open-link') openLink(el.getAttribute('data-url'));
+      else if (act === 'check-new-version') {
+        if (!versionCheckBusy) {
+          versionCheckBusy = true;
+          showMessage('正在检测新版本…');
+          checkUpdate(true).then(function () { versionCheckBusy = false; }, function () { versionCheckBusy = false; });
+        }
+      }
       else if (act === 'update-start') doUpdate();
       else if (act === 'update-reboot') rebootPhone();
       else if (act === 'update-reloadpage') { try { location.reload(); } catch (e) { exitWebUi(); } }

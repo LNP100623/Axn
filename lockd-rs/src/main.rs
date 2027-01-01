@@ -130,7 +130,7 @@ const PROC_ADJ_TOP_MAX: i32 = 100;
 const LEAVE_CONFIRM_MS: u64 = 900;
 
 /// 二进制版本（写进启动日志，与 module.prop 对齐）
-const VERSION: &str = "v1.10.1";
+const VERSION: &str = "v1.10.2";
 /// worker 心跳文件：每 30 秒写一次，supervisor 用它判断 worker 是否卡死
 const BEAT: &str = "/data/adb/rotate_lock_right/.beat";
 const BEAT_EVERY_MS: u64 = 30000;
