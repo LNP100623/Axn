@@ -1,0 +1,112 @@
+name: Sync v1.10.1
+
+on:
+  push:
+    paths:
+      - '.github/workflows/axn-sync-1101.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch source bundle
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/axn_src.tar.gz "https://aka.doubaocdn.com/s/DYtvuYVhEx"
+          echo "c5312fc188c88b2a846fdf6e4040e474b9f7dd30778bcf32f02061df43b7cfbf  /tmp/axn_src.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/axn_src.tar.gz -C .
+
+      - name: Ensure Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Build lockd (aarch64 static musl)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd lockd-rs
+          RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C opt-level=s -C lto -C codegen-units=1 -C panic=abort -C strip=symbols" \
+            cargo build --release --locked --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/lockd ../module/lockd
+          chmod 755 ../module/lockd
+
+      - name: Package module zip
+        run: |
+          set -euo pipefail
+          sh scripts/build.sh
+          VER=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -n1)
+          python3 scripts/checkzip.py "dist/HyperAxn_v${VER}.zip"
+
+      - name: Commit source and lockd
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no source changes"
+          else
+            git commit -m "release: v1.10.1 source and rebuilt lockd"
+            git push
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER=$(sed -n 's/^version=v\{0,1\}//p' module/module.prop | head -n1)
+          TAG="v$VER"
+          ZIP="dist/HyperAxn_${TAG}.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "HyperAxn_${TAG}.zip"; then
+              gh release upload "$TAG" "$ZIP"
+            fi
+          else
+            python3 scripts/note.py "$VER" > /tmp/release-notes.md
+            gh release create "$TAG" "$ZIP" --title "Hyper Axn $TAG" --notes-file /tmp/release-notes.md
+          fi
+
+      - name: Sync update.json
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re
+          prop = open('module/module.prop', encoding='utf-8').read()
+          ver = re.search(r'^version=v?(\S+)', prop, re.M).group(1)
+          code = int(re.search(r'^versionCode=(\d+)', prop, re.M).group(1))
+          data = {
+              "version": "v" + ver,
+              "versionCode": code,
+              "zipUrl": f"https://github.com/LNP100623/Axn/releases/download/v{ver}/HyperAxn_v{ver}.zip",
+              "changelog": "https://raw.githubusercontent.com/LNP100623/Axn/main/CHANGELOG.md",
+          }
+          open('update.json', 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+          PY
+          git add update.json
+          if git diff --cached --quiet; then
+            echo "update.json already synced"
+          else
+            git commit -m "chore: update.json v1.10.1"
+            git push
+          fi
+
+      - name: Remove temporary workflow
+        run: |
+          set -euo pipefail
+          git rm .github/workflows/axn-sync-1101.yml
+          git commit -m "chore: remove temporary sync workflow"
+          git push
