@@ -4,6 +4,25 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.10.0（2027-01-02）
+
+#### 强制锁帧重做 + 小米云控压制 + 打游戏轻量化，修开着散热器仍掉帧
+
+- **强制锁帧引擎重做**：
+  - SF 1035 backdoor 硬锁显示模式，每 4 秒（diehot 每 1.2 秒）无条件重压；切换档位后约 0.8 秒、之后每 60 秒用一次 `dumpsys SurfaceFlinger` 回读 `activeMode` 核验，被系统/其他工具改回就立刻压回并写日志。
+  - 开启时备份并写入 `system peak_refresh_rate / min_refresh_rate / user_refresh_rate`（以及原本存在的 `secure miui_refresh_rate`），关闭、回到桌面、离开游戏、模块被禁用/卸载时先发 `1035 i32 -1` 退出 backdoor 再按备份还原（当前值已被用户手动改过则不覆盖）。
+  - per-UID 1039 覆盖跟随前台游戏，切游戏清旧 uid，同一 uid 每 10 秒重压一次防被改写；全局强锁与游戏内锁帧统一走同一套引擎，不再互相清状态。
+  - 修正 `service call SurfaceFlinger 1035` 的失败判定，失败日志 30 秒节流。
+- **小米云控压制（默认开启）**：强锁/游戏锁帧生效期间执行 `am force-stop` + `pm clear` + `pm disable-user com.xiaomi.joyose`，阻断 Joyose 云控按温度/规则动态降帧；关闭强锁/游戏锁帧、卸载或模块被禁用时自动 `pm enable` 恢复。WebUI「强锁帧率」区新增「小米云控压制」开关（`DATA/.cloud_guard_off`），可随时关闭。
+- **修「开着散热器还时不时掉帧」**：减少打游戏期间高频 Java 进程冷启动
+  - 亮灭屏判断优先读背光 sysfs，不再高频 `dumpsys power`；
+  - 锁定时用 `/proc/<pid>/oom_score_adj` 廉价确认游戏是否仍在前台，任务栈全量核对降为 12 秒兜底，未锁定时用 `/proc` 探测已配置游戏进程出现才查任务栈（15 秒兜底、最小间隔 1 秒）；
+  - 方向核验 2.5 秒 → 8 秒（次数同步调整保持约 30 秒确认窗口）；`accelerometer_rotation` 核验 10 秒 → 30 秒；SurfaceFlinger 核验只在切档/60 秒时跑一次；
+  - 1035/1039 全部走原生 `service` 二进制，不触发 ART VM 冷启动。
+- **WebUI**：强锁帧率说明改为「硬锁显示模式 + 写系统刷新率设置」；烫死模式说明改为每 1.2 秒重压；强锁帧率区新增「小米云控压制」开关行并回读状态。
+- **模块简介精简**：`module.prop` 只保留功能名（游戏方向锁定、全局与游戏强锁帧率、小米云控压制、WebUI 管理、看门狗守护、免重启热重载）。
+- `uninstall.sh` 增加退出 1035 backdoor、按备份还原刷新率设置、恢复 Joyose；`lockd` 版本串 `v1.10.0`，`module.prop` versionCode 11000，`update.json` 同步。
+
 ## v1.9.1（2027-01-02）
 
 #### 安装即生效（免重启）：KernelSU 热安装 + 旧管理器兜底 + 模块简介精简

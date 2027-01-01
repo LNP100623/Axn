@@ -54,10 +54,46 @@ if [ -f "$GAMES_CONF" ]; then
     done < "$GAMES_CONF"
 fi
 
-# 刷新率不在这里硬切：1035 的参数是 display mode id，不是赫兹值。
-# 本机 id=0 对应 120Hz（60Hz 是 id=2），写 `1035 i32 0` 等于把屏幕硬锁在高刷，
-# 跟「复位」正好相反。卸载后必然重启，SurfaceFlinger 会重新初始化 activeMode，
-# 交给系统自己接管就行。
+# v1.10.0：退出 SurfaceFlinger 1035 backdoor，并按备份还原系统刷新率设置。
+# 1035 i32 -1 在 AOSP 里是非法 mode，会清掉 mDebugDisplayModeSetByBackdoor，
+# 让 DisplayManager 重新接管刷新率；即使失败也不影响卸载后重启恢复。
+service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
+FPS_BACKUP=/data/adb/rotate_lock_right/fps_backup.conf
+FPS_WRITTEN=$(sed -n 's/^written=//p' "$FPS_BACKUP" 2>/dev/null | head -1)
+restore_fps_key() {
+    ns="$1"; key="$2"; bk="$3"
+    orig=$(sed -n "s/^$bk=//p" "$FPS_BACKUP" 2>/dev/null | head -1)
+    # secure miui_refresh_rate 原来没有就不动；system 三键原来 null 则删除我们写入的键
+    if [ "$bk" = "miui" ] && { [ -z "$orig" ] || [ "$orig" = "null" ]; }; then
+        return 0
+    fi
+    if [ -z "$FPS_WRITTEN" ] || [ "$FPS_WRITTEN" = "0" ]; then
+        return 0
+    fi
+    cur=$(settings get "$ns" "$key" 2>/dev/null | tr -d ' \r\n')
+    keep=0
+    if [ "$cur" = "$FPS_WRITTEN" ] || [ "$cur" = "${FPS_WRITTEN}.0" ] || [ -z "$cur" ] || [ "$cur" = "null" ]; then
+        keep=1
+    fi
+    # 当前值已被用户手动改成别的帧率：不覆盖
+    [ "$keep" = "1" ] || return 0
+    if [ -z "$orig" ] || [ "$orig" = "null" ]; then
+        settings delete "$ns" "$key" >/dev/null 2>&1
+    else
+        settings put "$ns" "$key" "$orig" >/dev/null 2>&1
+    fi
+}
+if [ -f "$FPS_BACKUP" ]; then
+    restore_fps_key system peak_refresh_rate peak
+    restore_fps_key system min_refresh_rate min
+    restore_fps_key system user_refresh_rate user
+    restore_fps_key secure miui_refresh_rate miui
+fi
+
+# 恢复被本模块冻结的小米 Joyose（仅当标记存在时）
+if [ -f /data/adb/rotate_lock_right/.joyose_disabled_by_axn ]; then
+    pm enable --user 0 com.xiaomi.joyose >/dev/null 2>&1
+fi
 
 rm -rf /data/adb/rotate_lock_right
 # 热重载残留（未重启就卸载时 modules_update 里可能还有一份新包）

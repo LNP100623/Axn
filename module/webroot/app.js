@@ -8,6 +8,7 @@
     DEFAULT_FPS: DATA_DIR + '/default_fps',
     FORCE_FPS: DATA_DIR + '/force_fps',
     FPS_MODE: DATA_DIR + '/fps_mode',
+    CLOUD_GUARD_OFF: DATA_DIR + '/.cloud_guard_off',
     MANUAL_LOCK: DATA_DIR + '/manual_lock',
     LOCK_ENABLED: DATA_DIR + '/.lock_enabled',
     AUTO_RESOLUTION: DATA_DIR + '/.auto_resolution',
@@ -139,6 +140,7 @@
       defaultFps: 0,
       forceFps: 0,
       fpsDiehot: false,
+      cloudGuard: true,
       supportedFps: [],
       games: [],
       lockedPkg: null,
@@ -510,6 +512,7 @@
       'echo ==FPS==; test ! -e ' + P.DEFAULT_FPS + ' || cat ' + P.DEFAULT_FPS + '; ' +
       'echo ==FORCE_FPS==; test ! -e ' + P.FORCE_FPS + ' || cat ' + P.FORCE_FPS + '; ' +
       'echo ==FPS_MODE==; test ! -e ' + P.FPS_MODE + ' || cat ' + P.FPS_MODE + '; ' +
+      'echo ==CLOUD_OFF==; test -f ' + P.CLOUD_GUARD_OFF + ' && echo yes; ' +
       // SurfaceFlinger 只 dump 一次：原来一次刷新要拉起 3 次全量 dumpsys SF。
       'SF=$(dumpsys SurfaceFlinger 2>/dev/null); ' +
       "echo ==SFACTIVE==; printf '%s\\n' \"$SF\" | grep -m1 -oE 'activeMode=\\{id=[0-9]+|activeModeId=[0-9]+'; " +
@@ -535,6 +538,7 @@
     var ff = toIntOrNull((sec.FORCE_FPS || '').trim());
     st.forceFps = ff === null ? 0 : ff;
     st.fpsDiehot = (sec.FPS_MODE || '').trim() === 'diehot';
+    st.cloudGuard = sec.CLOUD_OFF !== 'yes';
 
     var sfModes = parseSfModes((sec.SFMODES || '') + '\n' + (sec.SFACTIVE || ''));
     var sup = [];
@@ -719,7 +723,7 @@
 
     h += '<div class="group-title">强锁帧率</div>';
     h += '<div class="card">' + toggleRow('强制锁帧',
-      st.forceFps > 0 ? ('已开启：持续压住 ' + st.forceFps + ' Hz，被调低就压回来') : '关闭时不干预刷新率（游戏内仍按各自配置锁）',
+      st.forceFps > 0 ? ('已开启：硬锁显示模式 + 写入系统刷新率设置，被改低/重置会立刻压回 ' + st.forceFps + ' Hz') : '关闭时不干预刷新率（游戏内仍按各自配置锁）',
       st.forceFps > 0, 'toggle-force-fps') + '</div>';
 
     if (st.forceFps > 0) {
@@ -731,8 +735,13 @@
       }
       h += '</div></div>';
       h += '<div class="card">' + toggleRow('烫死机主不掉帧',
-        st.fpsDiehot ? '不管温度与系统降频，每 2 秒无条件重压一次' : '正常：检测到被改低才压回来',
+        st.fpsDiehot ? '不管温度与系统降频，每 1.2 秒无条件重压一次，并定期回读核验' : '正常：每 4 秒重压一次 + 被改低/60 秒核验压回',
         !!st.fpsDiehot, 'toggle-diehot') + '</div>';
+    }
+    if (st.installed) {
+      h += '<div class="card">' + toggleRow('小米云控压制',
+        st.cloudGuard ? '强锁/游戏锁帧生效时冻结 Joyose 云控限帧；关闭或卸载自动恢复' : '已关闭：不冻结 Joyose，仅靠 1035/刷新率设置硬锁',
+        !!st.cloudGuard, 'toggle-cloud-guard') + '</div>';
     }
 
     if (st.games && st.games.length > 0) {
@@ -1303,6 +1312,23 @@
       }
     } catch (e) {}
     if (!ok) showMessage('强锁模式写入失败');
+    await refreshState();
+  }
+
+  async function toggleCloudGuard(on) {
+    if (!ensureRoot()) return;
+    var ok = false;
+    try {
+      if (on) {
+        await exec("rm -f '" + P.CLOUD_GUARD_OFF + "'");
+      } else {
+        await exec("mkdir -p '" + DATA_DIR + "'; touch '" + P.CLOUD_GUARD_OFF + "'");
+      }
+      var chk = await exec("test -f '" + P.CLOUD_GUARD_OFF + "' && echo yes");
+      var exists = chk.stdout.trim() === 'yes';
+      ok = exists === !on;
+    } catch (e) {}
+    if (!ok) showMessage('小米云控压制设置写入失败');
     await refreshState();
   }
 
@@ -2111,6 +2137,7 @@
       } else if (act === 'set-force-fps') {
         setForceFps(parseInt(el.getAttribute('data-fps'), 10) || 0);
       } else if (act === 'toggle-diehot') setFpsDiehot(!(S.state && S.state.fpsDiehot));
+      else if (act === 'toggle-cloud-guard') toggleCloudGuard(!(S.state && S.state.cloudGuard));
       else if (act === 'restart-lockd') doRestartLockd();
       else if (act === 'refresh-home') refreshState();
       else if (act === 'set-filter') {

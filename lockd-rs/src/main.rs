@@ -44,6 +44,7 @@ mod parse;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -59,6 +60,13 @@ const FORCE_FPS: &str = "/data/adb/rotate_lock_right/force_fps";
 /// 强锁模式：内容为 `diehot` 时是「烫死机主不掉帧」——无条件反复下发；
 /// 其他值（或文件不存在）为正常模式——核对当前档位，被改掉才压回去。
 const FPS_MODE: &str = "/data/adb/rotate_lock_right/fps_mode";
+/// 强锁期间写过的系统刷新率设置备份（原值 + 我们写入的值），退出/卸载时按它还原。
+const FPS_BACKUP: &str = "/data/adb/rotate_lock_right/fps_backup.conf";
+/// 存在即关闭「小米云控压制」（默认开启：冻结 Joyose 云控限帧/稳帧）。
+const CLOUD_GUARD_OFF: &str = "/data/adb/rotate_lock_right/.cloud_guard_off";
+/// 标记 Joyose 是被本模块禁用的，退出时只恢复自己禁用的那一份。
+const JOYOSE_MARK: &str = "/data/adb/rotate_lock_right/.joyose_disabled_by_axn";
+const JOYOSE_PKG: &str = "com.xiaomi.joyose";
 /// 退出游戏后是否自动开启控制中心的「方向锁定」。
 /// 存在该文件即开启（默认关闭，按需由 App 或手动 touch 打开）。
 const KEEP_LOCK_AFTER_EXIT: &str = "/data/adb/rotate_lock_right/.keep_orient_lock";
@@ -93,19 +101,36 @@ const LOOP_LOCKED_MS: u64 = 800;
 /// 6 秒 + 方向核验 2.5 秒一次 → 锁定时 `dumpsys power` 实际约 5 秒才跑一次；
 /// 灭屏后最多晚 6 秒切到慢速轮询，期间 enforce_rot 的 10 次连续异常阈值（≈25 秒）
 /// 远大于它，不会因缓存误判重建方向锁。
-const AWAKE_TTL_MS: u64 = 6000;
+const AWAKE_TTL_MS: u64 = 8000;
 /// 锁定时 `accelerometer_rotation` 核验间隔（`settings` 每次都是一次 JVM 启动）
-const ACC_CHECK_MS: u64 = 10000;
-/// 方向锁核验间隔
-const ROT_CHECK_MS: u64 = 2500;
-/// 全局强锁帧率：normal 核对间隔 / diehot 无条件下发间隔
-const FORCE_NORMAL_MS: u64 = 5000;
-const FORCE_DIEHOT_MS: u64 = 2000;
-/// 游戏内锁帧核对间隔
-const GAME_FPS_MS: u64 = 5000;
+const ACC_CHECK_MS: u64 = 30000;
+/// 方向锁核验间隔。原来 2.5 秒一次 `dumpsys window displays`（整段 WMS dump），
+/// 打游戏时每 2.5 秒拉起一次 ART VM 会让帧时间周期性地抖一下；改为 8 秒，
+/// 进游戏/切应用/亮屏仍会立刻重建，失败要连续 2 次才修，不影响实际锁定。
+const ROT_CHECK_MS: u64 = 8000;
+/// 帧率锁：native `service call 1035` 心跳间隔（normal / diehot）。
+/// `service` 是 C++ 原生程序（不是 `wm`/`settings` 那种 ART VM），每 4 秒一次
+/// 只有几毫秒 CPU；无条件重压保证 SF 被别的工具重置后 4 秒内又钉回去。
+const FPS_HEARTBEAT_MS: u64 = 4000;
+const FPS_HEARTBEAT_DIEHOT_MS: u64 = 1200;
+/// 用一次 `dumpsys SurfaceFlinger` 回读核验 activeMode 的间隔。
+/// 全程不每 5 秒 dump SF：全量 SF dump 会让合成线程停一下，正是掉帧来源之一。
+const FPS_VERIFY_MS: u64 = 60000;
+/// per-UID 1039 帧率覆盖重压间隔（防止被其它模块/云控改写）
+const UID_PUSH_MS: u64 = 10000;
+/// 锁定时周期性全量核对任务栈的兜底间隔；平时靠 /proc oom_score_adj 廉价判断。
+const TASKS_SAFETY_LOCKED_MS: u64 = 12000;
+/// 未锁定时的兜底核对间隔（有配置游戏进程出现时另有 /proc 即时触发）。
+const TASKS_IDLE_FALLBACK_MS: u64 = 15000;
+/// 未锁定时的任务栈查询最小间隔，避免游戏进程短暂 visible 时连着刷 dumpsys。
+const TASKS_MIN_GAP_MS: u64 = 1000;
+/// oom_score_adj <= 100 视为前台/可见（TOP_APP=0，VISIBLE_APP=100）。
+const PROC_ADJ_TOP_MAX: i32 = 100;
+/// 前台游戏进程优先级掉下去后，连续确认多久再跑一次重核对（避免浮层闪一下误判）。
+const LEAVE_CONFIRM_MS: u64 = 900;
 
 /// 二进制版本（写进启动日志，与 module.prop 对齐）
-const VERSION: &str = "v1.9.1";
+const VERSION: &str = "v1.10.0";
 /// worker 心跳文件：每 30 秒写一次，supervisor 用它判断 worker 是否卡死
 const BEAT: &str = "/data/adb/rotate_lock_right/.beat";
 const BEAT_EVERY_MS: u64 = 30000;
@@ -405,25 +430,29 @@ struct Daemon {
     /// 小窗保持：游戏变小窗时不释放，只保持
     window_hold: bool,
     unknown_rounds: u32,
-    /// 已应用的刷新率，避免重复下发
-    cur_fps: i32,
     /// 全局强锁档位（0 = 关），来自 FORCE_FPS
     force_fps: i32,
-    /// 强锁模式，`diehot` = 无条件反复压住
+    /// 强锁模式，`diehot` = 无条件高频重压
     force_mode: String,
     force_mtime: Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)>,
     /// 设备支持的 (帧率, mode id)，降序缓存
     supported: Vec<(i32, u32)>,
-    /// 当前已强锁到的档位（0 = 没在强锁）
-    force_applied: i32,
-    /// 游戏内 fps 已应用到的档位（0 = 没应用）
-    ///
-    /// 必须与 `force_applied` 分开：两者共用一份状态时，全局强锁关着的那一侧
-    /// 会在每轮把对方的记录清零，导致日志在「已关闭 / 120Hz」之间反复刷、
-    /// 并让节流判断失效（每轮都重新下发命令）。
-    game_fps_applied: i32,
-    /// 游戏内锁帧的独立节流时刻（与全局强锁的 last_force 互不干扰）
-    last_game_force: Option<Instant>,
+    /// 上次尝试解析 supported 的时刻（解析失败时节流重试，避免每轮 dump SF）
+    last_supported_try: Option<Instant>,
+    /// 当前强锁引擎真正锁住的档位 hz / SF mode id（0 = 未启用）
+    fps_target: i32,
+    fps_mode_id: u32,
+    fps_mode_diehot: bool,
+    /// 距上次无条件重压 1035 的时刻
+    fps_last_heartbeat: Option<Instant>,
+    /// 距上次回读核验 activeMode 的时刻
+    fps_last_verify: Option<Instant>,
+    /// 刚切换档位后需要尽快回读核验一次
+    fps_verify_soon: bool,
+    /// 距上次重压 per-UID 1039 的时刻
+    fps_last_uid_push: Option<Instant>,
+    /// 1035 下发失败日志节流
+    last_fps_err_log: Option<Instant>,
     /// 当前前台游戏的 uid（用于 1039 per-UID 帧率覆盖）
     fg_game_uid: Option<i32>,
     /// 已下发的 per-UID 覆盖 uid -> fps。
@@ -437,8 +466,8 @@ struct Daemon {
     ignore_ok: bool,
     /// 已下发的 compat 覆盖集合 (包名, 项名, 是否启用)
     compat_applied: std::collections::HashSet<(String, String, bool)>,
-    /// 上次无条件下发时刻（diehot 限速）
-    last_force: Option<Instant>,
+    /// 云控压制：本进程是否已经检查/执行过 Joyose 冻结
+    cloud_guard_checked: bool,
     /// 当前锁定写入的 rotation 值（1 或 3），供每轮核验
     applied_rot: i32,
     /// 连续多少轮核验失败（HyperOS 把 user_rotation 顶回 0）
@@ -478,6 +507,23 @@ struct Daemon {
     last_acc_check: Option<Instant>,
     /// 上次写心跳文件时刻
     last_beat: Option<Instant>,
+    /// 背光 sysfs 路径：None 且 probed=true 表示探测过但不可用，回退 dumpsys power。
+    /// 读背光只需一次 open/read，不需要拉起 Java VM，是打游戏时判断亮灭屏的廉价方式。
+    backlight_path: Option<&'static str>,
+    backlight_probed: bool,
+    /// 上一轮是否亮屏（用于亮屏边沿清理节流计时）
+    was_awake: bool,
+    /// 上次任务栈查询时刻
+    last_tasks_query: Option<Instant>,
+    /// 锁定状态下距上次「兜底全量核对」的时刻
+    last_safety_tasks: Option<Instant>,
+    /// 未锁定状态下距上次「兜底全量核对」的时刻
+    last_idle_tasks: Option<Instant>,
+    /// 锁定状态里，/proc 显示前台游戏进程 adj 已掉下去的起始时刻
+    leave_suspect_since: Option<Instant>,
+    /// 已配置游戏包名对应的 UID 集合（/proc 廉价探测用）
+    game_uids: std::collections::HashSet<i32>,
+    game_uids_at: Option<Instant>,
 }
 
 impl Daemon {
@@ -490,20 +536,25 @@ impl Daemon {
             locked_pkg: String::new(),
             window_hold: false,
             unknown_rounds: 0,
-            cur_fps: 0,
             force_fps: 0,
             force_mode: String::new(),
             force_mtime: None,
             supported: Vec::new(),
-            force_applied: 0,
-            game_fps_applied: 0,
-            last_game_force: None,
+            last_supported_try: None,
+            fps_target: 0,
+            fps_mode_id: 0,
+            fps_mode_diehot: false,
+            fps_last_heartbeat: None,
+            fps_last_verify: None,
+            fps_verify_soon: false,
+            fps_last_uid_push: None,
+            last_fps_err_log: None,
             fg_game_uid: None,
             uid_override: std::collections::HashMap::new(),
             rom: parse::RomFamily::Aosp,
             ignore_ok: false,
             compat_applied: std::collections::HashSet::new(),
-            last_force: None,
+            cloud_guard_checked: false,
             applied_rot: 0,
             rot_miss_rounds: 0,
             last_rot_check: None,
@@ -519,6 +570,15 @@ impl Daemon {
             awake_cache: None,
             last_acc_check: None,
             last_beat: None,
+            backlight_path: None,
+            backlight_probed: false,
+            was_awake: false,
+            last_tasks_query: None,
+            last_safety_tasks: None,
+            last_idle_tasks: None,
+            leave_suspect_since: None,
+            game_uids: std::collections::HashSet::new(),
+            game_uids_at: None,
         }
     }
 
@@ -542,16 +602,21 @@ impl Daemon {
             .unwrap_or_default();
 
         if fps != self.force_fps || mode != self.force_mode {
+            let old_fps = self.force_fps;
             self.force_fps = fps;
             self.force_mode = mode;
-            self.supported.clear();
-            self.force_applied = 0;
-            self.last_force = None;
             self.cmd.log.info(&format!(
                 "强锁帧率 {} (mode={})",
                 if fps > 0 { format!("{}Hz", fps) } else { "关闭".into() },
                 if self.force_mode.is_empty() { "normal" } else { &self.force_mode }
             ));
+            if old_fps > 0 && fps <= 0 {
+                // 关闭全局强锁：立刻退出 backdoor 并还原设置；
+                // 如果当前恰好在前台游戏，下一轮全量核对会按游戏自己的 fps 重新锁。
+                self.release_fps_engine("强锁关闭");
+                self.last_safety_tasks = None;
+                self.last_idle_tasks = None;
+            }
         }
     }
 
@@ -560,6 +625,11 @@ impl Daemon {
         if mtime != self.games_mtime {
             self.games = load_games();
             self.games_mtime = mtime;
+            self.game_uids_at = None;
+            if self.locked {
+                // 游戏列表/帧率刚改过，下一轮立刻核对一次，别等 12 秒兜底
+                self.last_safety_tasks = None;
+            }
             self.cmd.log.info(&format!("conf 加载 {} 个应用", self.games.len()));
         }
     }
@@ -649,12 +719,41 @@ impl Daemon {
         parse::obscured_fullscreen(&tasks).map(|t| t.pkg.clone())
     }
 
-    /// 屏幕是否亮着（AWAKE_TTL_MS = 6 秒缓存）。
+    /// 屏幕是否亮着。
     ///
-    /// v1.7.0 及以前每个主循环、每次 enforce_rot 都跑一次 `dumpsys power`，
-    /// 80ms 一轮时等于每秒 20+ 次，纯属白烧 CPU。这里缓存 AWAKE_TTL_MS，
-    /// 亮灭屏最多晚 2 秒感知，足够。
+    /// 优先读背光 sysfs：一次 open/read 就能判断亮灭屏，不拉起 Java VM。
+    /// 找不到背光节点时才回退到 `dumpsys power`（AWAKE_TTL_MS 缓存）。
+    /// 打游戏时每 0.6 秒跑一次 `dumpsys power` 就是一次 app_process 冷启动，
+    /// 是掉帧的隐形来源，所以这里必须走 sysfs 快路径。
     fn awake(&mut self) -> bool {
+        if !self.backlight_probed {
+            self.backlight_probed = true;
+            for p in [
+                "/sys/class/leds/lcd-backlight/brightness",
+                "/sys/class/backlight/panel0-backlight/brightness",
+                "/sys/class/backlight/lcd-backlight/brightness",
+                "/sys/class/leds/panel0-backlight/brightness",
+                "/sys/class/leds/backlight/brightness",
+            ] {
+                if let Ok(s) = fs::read_to_string(p) {
+                    if s.trim().parse::<i32>().is_ok() {
+                        self.backlight_path = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(p) = self.backlight_path {
+            if let Ok(s) = fs::read_to_string(p) {
+                if let Ok(v) = s.trim().parse::<i32>() {
+                    let on = v > 0;
+                    self.awake_cache = Some((Instant::now(), on));
+                    return on;
+                }
+            }
+            // 节点读失败（极少数机型节点权限/路径异常）：本次退回 dumpsys 兜底
+            self.backlight_path = None;
+        }
         if let Some((t, v)) = self.awake_cache {
             if t.elapsed() < Duration::from_millis(AWAKE_TTL_MS) {
                 return v;
@@ -675,6 +774,110 @@ impl Daemon {
         };
         self.awake_cache = Some((Instant::now(), v));
         v
+    }
+
+    /// 只读 /proc 判断指定 uid 的进程当前最低 oom_score_adj。
+    /// 不 fork 任何 Java 进程，打游戏时开销可忽略。
+    fn proc_uid_min_adj(uid: i32) -> Option<i32> {
+        let rd = fs::read_dir("/proc").ok()?;
+        let mut min: Option<i32> = None;
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let path = e.path();
+            let md = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if md.uid() != uid as u32 {
+                continue;
+            }
+            if let Ok(txt) = fs::read_to_string(path.join("oom_score_adj")) {
+                if let Ok(v) = txt.trim().parse::<i32>() {
+                    min = Some(match min {
+                        Some(m) if m <= v => m,
+                        _ => v,
+                    });
+                }
+            }
+        }
+        min
+    }
+
+    /// 刷新「已配置游戏的 UID 集合」（30 秒一次，读 packages.list）。
+    fn refresh_game_uids(&mut self) {
+        if self.games.is_empty() {
+            self.game_uids.clear();
+            return;
+        }
+        if let Some(t) = self.game_uids_at {
+            if t.elapsed() < Duration::from_secs(30) {
+                return;
+            }
+        }
+        self.game_uids_at = Some(Instant::now());
+        let txt = match fs::read_to_string("/data/system/packages.list") {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let mut wanted: Vec<&str> = Vec::new();
+        for k in self.games.keys() {
+            let pkg = k.split('@').next().unwrap_or(k.as_str());
+            if !pkg.is_empty() {
+                wanted.push(pkg);
+            }
+        }
+        let mut uids = std::collections::HashSet::new();
+        for line in txt.lines() {
+            let mut it = line.split_whitespace();
+            let pkg = it.next().unwrap_or("");
+            let uid = it.next().and_then(|v| v.parse::<i32>().ok());
+            if wanted.contains(&pkg) {
+                if let Some(u) = uid {
+                    uids.insert(u);
+                }
+            }
+        }
+        self.game_uids = uids;
+    }
+
+    /// 未锁定时用 /proc 廉价探测：是否有已配置游戏的进程处于前台/可见。
+    /// 只有它返回 true 才去跑 `dumpsys activity activities`。
+    fn proc_game_hint(&mut self) -> bool {
+        self.refresh_game_uids();
+        if self.game_uids.is_empty() {
+            return false;
+        }
+        let rd = match fs::read_dir("/proc") {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let path = e.path();
+            let md = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !self.game_uids.contains(&(md.uid() as i32)) {
+                continue;
+            }
+            if let Ok(txt) = fs::read_to_string(path.join("oom_score_adj")) {
+                if let Ok(v) = txt.trim().parse::<i32>() {
+                    if v <= PROC_ADJ_TOP_MAX {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     // ---------------- 方向读取 ----------------
@@ -1215,10 +1418,11 @@ impl Daemon {
             return;
         }
 
-        // 结构坏了：2 次（约 4 秒）就能确认，立即修。
-        // 只是角度偏：要 10 次（约 20 秒）才动手 —— 这个时间尺度远大于
+        // 结构坏了：2 次（约 16 秒）就能确认，立即修。
+        // 只是角度偏：要 4 次（约 32 秒）才动手 —— 这个时间尺度远大于
         // 系统重排、游戏切场景的波动周期，不会误判、不会制造抖动。
-        let need = if broken { 2 } else { 10 };
+        // （ROT_CHECK_MS 从 2.5s 调到 8s 后次数同步下调，保持约 30 秒确认窗口）
+        let need = if broken { 2 } else { 4 };
         self.rot_miss_rounds += 1;
         if self.rot_miss_rounds < need {
             return;
@@ -1420,7 +1624,6 @@ impl Daemon {
         // 一并清掉 per-UID 帧率覆盖与 compat 方向覆盖，避免残留影响其它应用
         self.clear_uid_override();
         self.clear_compat();
-        self.cur_fps = 0;
         self.applied_rot = 0;
         self.rot_miss_rounds = 0;
         self.last_rot_check = None;
@@ -1459,95 +1662,347 @@ impl Daemon {
         }
     }
 
-    // ---------------- 锁帧 ----------------
+    // ---------------- 强锁帧率引擎 ----------------
 
-    /// 全局强锁：只看 FORCE_FPS，不看当前前台是什么。
-    ///
-    /// normal：核对当前 mode，被系统/游戏改掉才重新下发。
-    /// diehot：不看当前状态，按固定间隔无条件重发（压住温控/自适应刷新）。
-    fn enforce_force_fps(&mut self) {
-        if self.force_fps <= 0 {
-            if self.force_applied != 0 {
-                self.force_applied = 0;
-                self.clear_uid_override();
-                self.cmd.log.info("强锁帧率 已关闭");
-            }
-            return;
-        }
-        let want = self.force_fps;
-        let diehot = self.force_mode == "diehot";
-        self.enforce_fps_to(want, diehot);
+    fn sf_output_failed(s: &str) -> bool {
+        let bad = ["Exception", "Error", "Failed", "Invalid argument", "does not exist", "Permission Denial"];
+        bad.iter().any(|k| s.contains(k))
     }
 
-    /// 把帧率压到 want（不支持则回退）。diehot = 无条件重发。
-    /// 节流：normal 1s 核对一次，diehot 1.5s 压一次，避免 80ms 一轮狂刷命令。
-    ///
-    /// 双通道（2026-12-12 真机实测确认）：
-    /// - **1035** 全局切 display mode（改整屏刷新率）
-    /// - **1039** per-UID 帧率覆盖（`Backdoor={uid, fps}`），只影响该应用，
-    ///   不动整屏。两者可叠加：1035 定面板档位，1039 给游戏一个明确投票，
-    ///   部分 ROM 上能让游戏进高帧模式而不用把整屏拖下来。
-    fn enforce_fps_to(&mut self, want: i32, diehot: bool) {
-        if want <= 0 {
+    /// 发一条 `service call SurfaceFlinger ...`。`service` 是 C++ 原生程序，
+    /// 不走 ART VM 冷启动，打游戏期间高频调用也只有几毫秒开销。
+    fn sf_call(&mut self, args: &[&str]) -> bool {
+        let out = Command::new("/system/bin/service")
+            .arg("call")
+            .arg("SurfaceFlinger")
+            .args(args)
+            .output();
+        match out {
+            Ok(o) => {
+                let so = String::from_utf8_lossy(&o.stdout);
+                let se = String::from_utf8_lossy(&o.stderr);
+                let ok = o.status.success()
+                    && so.contains("Result: Parcel")
+                    && !Self::sf_output_failed(&so)
+                    && !Self::sf_output_failed(&se);
+                if !ok && self.cmd.log.debug {
+                    self.cmd.log.write(&format!(
+                        "sf_call 失败 args={:?} rc={:?} stdout={} stderr={}",
+                        args,
+                        o.status.code(),
+                        so.trim(),
+                        se.trim()
+                    ));
+                }
+                ok
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn sf_set_mode(&mut self, mode_id: u32) -> bool {
+        let ms = mode_id.to_string();
+        self.sf_call(&["1035", "i32", &ms])
+    }
+
+    fn sf_set_uid(&mut self, uid: i32, fps: f32) -> bool {
+        let us = uid.to_string();
+        let fs = format!("{:.1}", fps);
+        self.sf_call(&["1039", "i32", &us, "f", &fs])
+    }
+
+    fn log_fps_error(&mut self, msg: &str) {
+        let due = self
+            .last_fps_err_log
+            .map(|t| t.elapsed() >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if due {
+            self.last_fps_err_log = Some(Instant::now());
+            self.cmd.log.info(msg);
+        }
+    }
+
+    /// 备份系统刷新率设置的原值（只在首次写入前备份一次）。
+    fn backup_fps_settings(&mut self) {
+        if std::path::Path::new(FPS_BACKUP).exists() {
             return;
         }
-        let gap = if diehot { FORCE_DIEHOT_MS } else { FORCE_NORMAL_MS };
-        let due = self
-            .last_force
-            .map(|t| t.elapsed() >= Duration::from_millis(gap))
-            .unwrap_or(true);
-        // 先看节流再看当前档位：current_mode_id 要跑一次 dumpsys，
-        // 不拦在节流后面就是每 80ms 拉一遍，白白耗电。
-        if !due {
+        let peak = self
+            .cmd
+            .settings_get("peak_refresh_rate")
+            .unwrap_or_else(|| "null".into());
+        let min = self
+            .cmd
+            .settings_get("min_refresh_rate")
+            .unwrap_or_else(|| "null".into());
+        let user = self
+            .cmd
+            .settings_get("user_refresh_rate")
+            .unwrap_or_else(|| "null".into());
+        let miui = self
+            .cmd
+            .capture("/system/bin/settings", &["get", "secure", "miui_refresh_rate"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "null".into());
+        let norm = |v: String| if v.is_empty() { "null".to_string() } else { v };
+        let body = format!(
+            "peak={}\nmin={}\nuser={}\nmiui={}\nwritten=0\n",
+            norm(peak),
+            norm(min),
+            norm(user),
+            norm(miui)
+        );
+        if let Err(e) = fs::write(FPS_BACKUP, body) {
+            self.cmd
+                .log
+                .info(&format!("备份刷新率设置失败: {}", e));
+        }
+    }
+
+    fn read_fps_backup() -> Option<HashMap<String, String>> {
+        let txt = fs::read_to_string(FPS_BACKUP).ok()?;
+        let mut map = HashMap::new();
+        for line in txt.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        Some(map)
+    }
+
+    fn update_fps_backup_written(hz: i32) {
+        if let Some(mut map) = Self::read_fps_backup() {
+            map.insert("written".to_string(), hz.to_string());
+        }
+    }
+
+    /// 三层写系统刷新率设置：即使 SF 1035 被别的东西重置/退出 backdoor，
+    /// DisplayManager 下发的策略也还是目标帧率，不会被云控/省电悄悄降回 60。
+    fn write_fps_settings(&mut self, hz: i32) {
+        self.backup_fps_settings();
+        let hz_s = hz.to_string();
+        for key in ["peak_refresh_rate", "min_refresh_rate", "user_refresh_rate"] {
+            self.cmd.run("/system/bin/settings", &["put", "system", key, &hz_s]);
+        }
+        let miui = Self::read_fps_backup()
+            .and_then(|m| m.get("miui").cloned())
+            .unwrap_or_else(|| "null".into());
+        // 只在原值存在（非 null）时才写 secure miui_refresh_rate，避免凭空写入系统不认的键
+        if miui != "null" && !miui.is_empty() {
+            self.cmd.run(
+                "/system/bin/settings",
+                &["put", "secure", "miui_refresh_rate", &hz_s],
+            );
+        }
+        Self::update_fps_backup_written(hz);
+    }
+
+    fn same_fps_value(a: &str, b: &str) -> bool {
+        let pa = a.trim().parse::<f64>();
+        let pb = b.trim().parse::<f64>();
+        match (pa, pb) {
+            (Ok(x), Ok(y)) => (x - y).abs() < 0.5,
+            _ => a.trim() == b.trim(),
+        }
+    }
+
+    /// 还原刷新率设置。只恢复「当前值仍是我们当时写的值」的键，
+    /// 避免覆盖用户后来自己手动改过的刷新率设置。
+    fn restore_fps_settings(&mut self) {
+        let map = match Self::read_fps_backup() {
+            Some(m) => m,
+            None => return,
+        };
+        let written = map
+            .get("written")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        let entries = [
+            ("system", "peak_refresh_rate", "peak"),
+            ("system", "min_refresh_rate", "min"),
+            ("system", "user_refresh_rate", "user"),
+            ("secure", "miui_refresh_rate", "miui"),
+        ];
+        let ws = written.to_string();
+        for (ns, key, bk) in entries {
+            let orig = map.get(bk).cloned().unwrap_or_default();
+            let orig_missing = orig.is_empty() || orig == "null";
+            // secure miui_refresh_rate 只在原值存在时才写过，原值缺失就跳过
+            if orig_missing && bk == "miui" {
+                continue;
+            }
+            let cur = self
+                .cmd
+                .capture("/system/bin/settings", &["get", ns, key])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let untouched = written > 0
+                && (Self::same_fps_value(&cur, &ws) || cur.is_empty() || cur == "null");
+            if !untouched {
+                continue;
+            }
+            if orig_missing {
+                // 原本是 null（未设置）：删掉我们写入的键，恢复系统默认
+                self.cmd
+                    .run("/system/bin/settings", &["delete", ns, key]);
+            } else {
+                self.cmd
+                    .run("/system/bin/settings", &["put", ns, key, &orig]);
+            }
+        }
+        let _ = fs::remove_file(FPS_BACKUP);
+    }
+
+    /// 统一强锁帧率引擎：
+    /// 1. SF 1035 backdoor 切显示模式 + 周期无条件重压（native service，非 Java）
+    /// 2. 系统刷新率设置三层写入 + 备份，退出时按条件恢复
+    /// 3. per-UID 1039 覆盖（前台游戏）
+    /// 4. 60 秒回读一次 activeMode 核验，被重置就立刻压回
+    /// 5. 检测到目标/模式变化才写设置打日志，避免刷屏
+    fn enforce_fps_engine(&mut self, want: i32, diehot: bool, uid: Option<i32>) {
+        if want <= 0 {
+            self.release_fps_engine("帧率目标为 0");
             return;
         }
         self.ensure_supported();
-        let pick = match pick_mode(&self.supported, want) {
+        let (actual_hz, mode_id) = match pick_mode(&self.supported, want) {
             Some(p) => p,
-            None => return,
-        };
-
-        // 节流时刻必须在查 current_mode_id 之前就记下：那个查询要跑一次
-        // dumpsys SurfaceFlinger，档位本来就对时会在下面提前 return，
-        // 放在 return 后更新等于没限频，每轮都白拉一次全量 dumpsys。
-        self.last_force = Some(Instant::now());
-
-        // per-UID 投票：有前台游戏 uid 时一并下发，帮助游戏识别高帧档
-        self.apply_uid_override(pick.0);
-
-        if !diehot && self.current_mode_id() == Some(pick.1) {
-            if self.force_applied != pick.0 {
-                self.force_applied = pick.0;
-                self.cmd
-                    .log
-                    .info(&format!("强锁帧率 {}Hz (mode {})", pick.0, pick.1));
+            None => {
+                self.log_fps_error("未解析到显示刷新率档位，暂无法锁帧（dumpsys SurfaceFlinger 格式变化？）");
+                return;
             }
+        };
+        let now = Instant::now();
+        let was_active = self.fps_target != 0;
+        let target_changed = self.fps_target != actual_hz || self.fps_mode_id != mode_id;
+
+        if target_changed {
+            self.fps_target = actual_hz;
+            self.fps_mode_id = mode_id;
+            self.fps_mode_diehot = diehot;
+            self.fps_verify_soon = true;
+            self.write_fps_settings(actual_hz);
+            let ok = self.sf_set_mode(mode_id);
+            self.fps_last_heartbeat = Some(now);
+            if !ok {
+                self.log_fps_error(&format!(
+                    "强锁帧率 1035 下发失败 mode={} ({}Hz)",
+                    mode_id, actual_hz
+                ));
+            }
+            let note = if actual_hz != want {
+                format!("（配置 {}，本机最高支持 {}）", want, actual_hz)
+            } else {
+                String::new()
+            };
+            if was_active {
+                self.cmd.log.info(&format!(
+                    "强锁帧率切换 {}Hz (mode {}){}",
+                    actual_hz, mode_id, note
+                ));
+            } else {
+                self.cmd.log.info(&format!(
+                    "强锁帧率 {}Hz (mode {}){}",
+                    actual_hz, mode_id, note
+                ));
+            }
+            self.fps_last_uid_push = None;
+        } else if self.fps_mode_diehot != diehot {
+            self.fps_mode_diehot = diehot;
+            self.fps_last_heartbeat = None;
+        }
+
+        // 无条件心跳重压：SF 每次 1035 都会清掉 backdoor 标志再重新 apply，
+        // 所以别的工具/云控就算重置了显示模式，最多一个心跳周期就会被钉回来。
+        let gap = if diehot {
+            FPS_HEARTBEAT_DIEHOT_MS
+        } else {
+            FPS_HEARTBEAT_MS
+        };
+        let heartbeat_due = self
+            .fps_last_heartbeat
+            .map(|t| t.elapsed() >= Duration::from_millis(gap))
+            .unwrap_or(true);
+        if heartbeat_due {
+            self.fps_last_heartbeat = Some(now);
+            if !self.sf_set_mode(self.fps_mode_id) {
+                self.log_fps_error(&format!(
+                    "强锁帧率 1035 心跳失败 mode={}",
+                    self.fps_mode_id
+                ));
+            }
+        }
+
+        // 回读核验：切档后不在同一次调用里立刻 dump（给显示模式切换留约 0.8 秒），
+        // 下一轮循环首验，之后每 60 秒一次。
+        let verify_due = !target_changed
+            && (self.fps_verify_soon
+                || self
+                    .fps_last_verify
+                    .map(|t| t.elapsed() >= Duration::from_millis(FPS_VERIFY_MS))
+                    .unwrap_or(true));
+        if verify_due {
+            self.fps_verify_soon = false;
+            self.fps_last_verify = Some(now);
+            if let Some(cur) = self.current_mode_id() {
+                if cur != self.fps_mode_id {
+                    let ok = self.sf_set_mode(self.fps_mode_id);
+                    if ok {
+                        self.fps_last_heartbeat = Some(now);
+                        self.cmd.log.info(&format!(
+                            "强锁帧率被改到 mode {}，已重新压回 {}Hz (mode {})",
+                            cur, self.fps_target, self.fps_mode_id
+                        ));
+                    } else {
+                        self.log_fps_error(&format!(
+                            "强锁帧率回读为 mode {}，重压 1035 失败",
+                            cur
+                        ));
+                    }
+                }
+            }
+        }
+
+        // per-UID 1039 覆盖：给游戏一个明确的帧率投票，也随心跳重压防被覆盖
+        self.apply_uid_override(actual_hz, uid, now);
+    }
+
+    /// 关闭强锁引擎：先退出 SF backdoor（1035 -1），再按备份还原刷新率设置、
+    /// 清掉 per-UID 覆盖与状态，确保系统/云控能恢复正常策略。
+    fn release_fps_engine(&mut self, why: &str) {
+        let had_backup = std::path::Path::new(FPS_BACKUP).exists();
+        let was_active = self.fps_target != 0;
+        if !was_active && !had_backup && self.uid_override.is_empty() {
             return;
         }
-        let ms = pick.1.to_string();
-        self.cmd.run("/system/bin/service", &["call", "SurfaceFlinger", "1035", "i32", &ms]);
-        if self.force_applied != pick.0 {
-            self.force_applied = pick.0;
-            let tag = if diehot { "烫死模式" } else { "已压回" };
-            self.cmd
-                .log
-                .info(&format!("强锁帧率 {}Hz (mode {}) {}", pick.0, pick.1, tag));
+        // 退出 backdoor：mode=-1 在 AOSP setActiveModeFromBackdoor 中非法，会清掉
+        // mDebugDisplayModeSetByBackdoor 并返回 BAD_VALUE；结果本身不重要，忽略失败。
+        let _ = self.sf_call(&["1035", "i32", "-1"]);
+        self.restore_fps_settings();
+        self.clear_uid_override();
+        self.fps_target = 0;
+        self.fps_mode_id = 0;
+        self.fps_mode_diehot = false;
+        self.fps_last_heartbeat = None;
+        self.fps_last_verify = None;
+        self.fps_verify_soon = false;
+        self.fps_last_uid_push = None;
+        if was_active || had_backup {
+            self.cmd.log.info(&format!("强锁帧率 已关闭（{}）", why));
         }
     }
 
     /// 给当前前台游戏的 uid 下发 1039 帧率覆盖（per-UID，不动整屏）。
-    ///
-    /// `service call SurfaceFlinger 1039 i32 <uid> f <fps>` 写的是
-    /// `FrameRateOverrideMappings::mFrameRateOverridesFromBackdoor`，
-    /// 是 per-app 精度最高的通道；传 0 表示删除。
-    /// 没有前台游戏 uid 时不下发，避免误伤系统界面。
-    fn apply_uid_override(&mut self, fps: i32) {
-        let uid = match self.fg_game_uid {
+    /// 切 uid 时清旧 uid；同一 uid 每 UID_PUSH_MS 重压一次防被改写。
+    fn apply_uid_override(&mut self, fps: i32, uid: Option<i32>, now: Instant) {
+        let uid = match uid {
             Some(u) if u > 0 => u,
-            _ => return,
+            _ => {
+                self.clear_uid_override();
+                return;
+            }
         };
-        // 切到别的游戏时，旧 UID 的覆盖不会自己消失，这里顺手清掉。
-        // 只留当前前台这一个，避免 SurfaceFlinger 侧越积越多。
         let stale: Vec<i32> = self
             .uid_override
             .keys()
@@ -1555,110 +2010,107 @@ impl Daemon {
             .filter(|u| *u != uid)
             .collect();
         for u in stale {
-            let us = u.to_string();
-            self.cmd.run(
-                "/system/bin/service",
-                &["call", "SurfaceFlinger", "1039", "i32", &us, "f", "0.0"],
-            );
-            self.uid_override.remove(&u);
-            if self.cmd.log.debug {
-                self.cmd.log.write(&format!("uid_override 清理旧 uid={}", u));
+            if self.sf_set_uid(u, 0.0) {
+                self.uid_override.remove(&u);
             }
         }
-        if self.uid_override.get(&uid) == Some(&fps) {
+        let same = self.uid_override.get(&uid) == Some(&fps);
+        let due = self
+            .fps_last_uid_push
+            .map(|t| t.elapsed() >= Duration::from_millis(UID_PUSH_MS))
+            .unwrap_or(true);
+        if same && !due {
             return;
         }
-        let fs = format!("{}.0", fps);
-        let us = uid.to_string();
-        self.cmd.run(
-            "/system/bin/service",
-            &["call", "SurfaceFlinger", "1039", "i32", &us, "f", &fs],
-        );
-        self.uid_override.insert(uid, fps);
-        if self.cmd.log.debug {
-            self.cmd.log.write(&format!(
-                "uid_override uid={} fps={}Hz",
-                uid, fps
-            ));
+        if self.sf_set_uid(uid, fps as f32) {
+            self.uid_override.insert(uid, fps);
+            self.fps_last_uid_push = Some(now);
+            if self.cmd.log.debug {
+                self.cmd.log.write(&format!("uid_override uid={} fps={}Hz", uid, fps));
+            }
         }
     }
 
-    /// 清除全部 per-UID 覆盖（退出游戏时调用，避免残留影响桌面）。
-    ///
-    /// 逐条清、逐条删记录：某一条清失败时保留在表里，下轮还会重试。
+    /// 清除全部 per-UID 覆盖（退出游戏/关引擎时调用，避免残留影响桌面）。
     fn clear_uid_override(&mut self) {
         let uids: Vec<i32> = self.uid_override.keys().copied().collect();
         for uid in uids {
-            let us = uid.to_string();
-            let rc = self.cmd.run(
-                "/system/bin/service",
-                &["call", "SurfaceFlinger", "1039", "i32", &us, "f", "0.0"],
-            );
-            if rc == 0 {
+            if self.sf_set_uid(uid, 0.0) {
                 self.uid_override.remove(&uid);
-            } else {
-                self.cmd
-                    .log
-                    .info(&format!("uid_override 清理失败 uid={} rc={}", uid, rc));
+            } else if self.cmd.log.debug {
+                self.cmd.log.write(&format!("uid_override 清理失败 uid={}", uid));
             }
         }
     }
 
-    /// 游戏内锁帧：与全局强锁同一套压制逻辑（normal 模式）。
-    /// 不再是「设一次就撒手」，每轮都会核对一次，被游戏自己改回去就压回来。
-    ///
-    /// 状态刻意与全局强锁分开（`game_fps_applied`），否则两边互相清零，
-    /// 日志会在「已关闭 / 120Hz」之间反复刷、节流也失效。
+    /// 游戏内锁帧：走同一套强锁引擎（normal 模式）。
     fn apply_fps(&mut self, fps: i32) {
         if fps <= 0 {
-            if self.game_fps_applied != 0 || !self.uid_override.is_empty() {
-                self.game_fps_applied = 0;
-                self.clear_uid_override();
-            }
+            self.release_fps_engine("游戏未配置帧率");
             return;
         }
-        // 必须节流 + 先核对当前档位：
-        // 旧实现每轮无条件重发 `service call SurfaceFlinger 1035`，
-        // 80ms 一轮会把 log 刷成几百行、也白白耗电。
-        let due = self
-            .last_game_force
-            .map(|t| t.elapsed() >= Duration::from_millis(GAME_FPS_MS))
-            .unwrap_or(true);
-        if !due {
-            return;
-        }
-        self.last_game_force = Some(Instant::now());
+        self.enforce_fps_engine(fps, false, self.fg_game_uid);
+    }
 
-        self.ensure_supported();
-        let pick = match pick_mode(&self.supported, fps) {
-            Some(p) => p,
-            None => return,
-        };
-        // 同步下发 per-UID 覆盖：这是各厂商（含 OPPO/vivo/三星）最能识别的通道，
-        // 只影响该应用、不动整屏刷新率，比只靠 1035 温和得多。
-        self.apply_uid_override(pick.0);
-        // 已经是目标档位就不动
-        if self.current_mode_id() == Some(pick.1) {
-            if self.game_fps_applied != pick.0 {
-                self.game_fps_applied = pick.0;
-                self.cmd
-                    .log
-                    .info(&format!("游戏帧率 {}Hz", pick.0));
+    /// 小米云控压制：强锁/游戏锁帧生效期间冻结 Joyose（云控动态降帧的源头）。
+    /// 只在米系 ROM 生效，且可通过 DATA/.cloud_guard_off 关闭；关闭/退出/卸载自动恢复。
+    fn sync_cloud_guard(&mut self, active: bool) {
+        let allowed = active
+            && !std::path::Path::new(CLOUD_GUARD_OFF).exists()
+            && matches!(self.rom, parse::RomFamily::Xiaomi);
+        if !allowed {
+            self.cloud_guard_checked = false;
+            if std::path::Path::new(JOYOSE_MARK).exists() {
+                let rc = self
+                    .cmd
+                    .run("/system/bin/pm", &["enable", "--user", "0", JOYOSE_PKG]);
+                if rc == 0 {
+                    let _ = fs::remove_file(JOYOSE_MARK);
+                    self.cmd.log.info("已恢复 Joyose（米系云控压制关闭）");
+                } else {
+                    self.cmd
+                        .log
+                        .info(&format!("恢复 Joyose 失败 rc={}（可在 root 管理器里手动启用）", rc));
+                }
             }
             return;
         }
-        let ms = pick.1.to_string();
-        self.cmd.run("/system/bin/service", &["call", "SurfaceFlinger", "1035", "i32", &ms]);
-        if self.game_fps_applied != pick.0 {
-            self.game_fps_applied = pick.0;
-            let note = if pick.0 != fps {
-                format!("（配置 {}，本机最高支持 {}）", fps, pick.0)
-            } else {
-                String::new()
-            };
+        if self.cloud_guard_checked {
+            return;
+        }
+        self.cloud_guard_checked = true;
+
+        let exists = Command::new("/system/bin/pm")
+            .args(["path", JOYOSE_PKG])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("package:"))
+            .unwrap_or(false);
+        if !exists {
+            return;
+        }
+        // 用户自己本来禁用的就不重复标记、也不恢复
+        let disabled_list = self
+            .cmd
+            .capture("/system/bin/pm", &["list", "packages", "-d"])
+            .unwrap_or_default();
+        let target = format!("package:{}", JOYOSE_PKG);
+        if disabled_list.lines().any(|l| l.trim() == target) {
+            return;
+        }
+        self.cmd.run("/system/bin/am", &["force-stop", JOYOSE_PKG]);
+        self.cmd.run("/system/bin/pm", &["clear", JOYOSE_PKG]);
+        let rc = self
+            .cmd
+            .run("/system/bin/pm", &["disable-user", "--user", "0", JOYOSE_PKG]);
+        if rc == 0 {
+            let _ = fs::write(JOYOSE_MARK, "1\n");
             self.cmd
                 .log
-                .info(&format!("游戏帧率 {}Hz{}", pick.0, note));
+                .info("已冻结 Joyose 云控限帧（关闭云控压制/卸载时自动恢复）");
+        } else {
+            self.cmd
+                .log
+                .info(&format!("冻结 Joyose 失败 rc={}（可手动禁用 com.xiaomi.joyose）", rc));
         }
     }
 
@@ -1675,6 +2127,12 @@ impl Daemon {
         if !self.supported.is_empty() {
             return;
         }
+        if let Some(t) = self.last_supported_try {
+            if t.elapsed() < Duration::from_secs(15) {
+                return;
+            }
+        }
+        self.last_supported_try = Some(Instant::now());
         let dump = match self.cmd.capture("/system/bin/dumpsys", &["SurfaceFlinger"]) {
             Some(d) => d,
             None => return,
@@ -1751,21 +2209,40 @@ impl Daemon {
 
         // 灭屏：不读任务栈、不压帧率（屏幕都关了，压刷新率没意义还费电）。
         // 已锁定的状态保持不动，亮屏后由 enforce_rot 核验，不会掉方向锁。
-        // awake 有 6 秒缓存，灭屏后最多多跑 6 秒正常逻辑就进入慢速待机。
         if !self.awake() {
+            self.was_awake = false;
             return;
+        }
+        if !self.was_awake {
+            self.was_awake = true;
+            self.last_rot_check = None;
+            self.fps_last_verify = None;
+            self.last_safety_tasks = None;
+            self.last_idle_tasks = None;
+            self.leave_suspect_since = None;
         }
 
         // 全局强锁帧率：独立开关，不看总开关也不看前台是哪个应用。
-        // 放在所有 return 之前，保证每轮都会核对一次。
-        self.enforce_force_fps();
+        // 放在所有 return 之前，保证每轮都会走一次引擎心跳（native service 很便宜）。
+        if self.force_fps > 0 {
+            let diehot = self.force_mode == "diehot";
+            self.enforce_fps_engine(self.force_fps, diehot, self.fg_game_uid);
+        }
+        // 米系云控压制：仅在强锁/游戏锁帧生效期间保持冻结 Joyose；关掉后自动恢复。
+        self.sync_cloud_guard(self.force_fps > 0 || self.fps_target != 0);
 
         // 总开关：没有 .lock_enabled 就只待机
         if !std::path::Path::new(LOCK_ENABLED).exists() {
+            if self.force_fps <= 0 && self.fps_target != 0 {
+                self.release_fps_engine("总开关已关");
+                self.fg_game_uid = None;
+            }
             if self.locked {
                 self.apply_unlock();
                 self.locked = false;
                 self.locked_pkg.clear();
+                self.leave_suspect_since = None;
+                self.last_safety_tasks = None;
                 self.cmd.log.say("unlocked (总开关已关)");
             }
             return;
@@ -1773,6 +2250,12 @@ impl Daemon {
 
         // 手动锁定优先：App 的「锁定充电口朝右/朝左」，对所有应用生效
         if let Some(dir) = self.manual_dir() {
+            // 手动方向锁定期间不跑游戏前台检测；若之前是游戏锁帧，先清理游戏引擎
+            // （全局强锁不受影响，tick 顶部已经处理）。
+            if self.force_fps <= 0 && self.fps_target != 0 {
+                self.release_fps_engine("手动方向锁定");
+                self.fg_game_uid = None;
+            }
             // 把方向编进 locked_pkg：只比「是不是 @manual」的话，
             // 用户从「朝右」改成「朝左」不会重新下发，屏幕就一直停在旧方向。
             let tag = format!("@manual:{}", dir);
@@ -1788,14 +2271,76 @@ impl Daemon {
             return;
         }
 
+        // ---- 任务栈按需查询 ----
+        // 打游戏时最大的开销是 `dumpsys activity activities`（每次都要冷启动 ART VM）。
+        // 锁定期间用 /proc/<pid>/oom_score_adj 廉价确认游戏进程是否还在前台：
+        // 还在前台就只在每 12 秒兜底时查一次任务栈；进程优先级掉下去并且持续
+        // LEAVE_CONFIRM_MS 后才查一次确认是否真的离开游戏。
+        // 未锁定时用 /proc 探测已配置游戏的进程是否可见，只有它出现（或 15 秒兜底）
+        // 才去查任务栈。
+        let need_tasks;
+        if self.locked {
+            if let Some(uid) = self.fg_game_uid {
+                let min_adj = Self::proc_uid_min_adj(uid);
+                let still_top = min_adj.map(|v| v <= PROC_ADJ_TOP_MAX).unwrap_or(false);
+                if still_top {
+                    self.leave_suspect_since = None;
+                } else if self.leave_suspect_since.is_none() {
+                    self.leave_suspect_since = Some(Instant::now());
+                }
+                let suspect_long = self
+                    .leave_suspect_since
+                    .map(|t| t.elapsed() >= Duration::from_millis(LEAVE_CONFIRM_MS))
+                    .unwrap_or(false);
+                let safety_due = self
+                    .last_safety_tasks
+                    .map(|t| t.elapsed() >= Duration::from_millis(TASKS_SAFETY_LOCKED_MS))
+                    .unwrap_or(true);
+                need_tasks = suspect_long || safety_due;
+            } else {
+                need_tasks = self
+                    .last_tasks_query
+                    .map(|t| t.elapsed() >= Duration::from_millis(4000))
+                    .unwrap_or(true);
+            }
+        } else {
+            let hint = self.proc_game_hint();
+            let gap_ok = self
+                .last_tasks_query
+                .map(|t| t.elapsed() >= Duration::from_millis(TASKS_MIN_GAP_MS))
+                .unwrap_or(true);
+            let fallback_due = self
+                .last_idle_tasks
+                .map(|t| t.elapsed() >= Duration::from_millis(TASKS_IDLE_FALLBACK_MS))
+                .unwrap_or(true);
+            need_tasks = (hint && gap_ok) || fallback_due;
+        }
+
+        if !need_tasks {
+            if self.locked {
+                self.enforce_rot();
+            }
+            return;
+        }
+
+        if !self.locked {
+            self.last_idle_tasks = Some(Instant::now());
+        }
+        self.last_tasks_query = Some(Instant::now());
         let tasks = match self.tasks() {
             Some(t) => t,
             None => {
                 // 查询失败：不要盲锁横屏，短暂宽限后释放
                 self.on_unknown("查询失败");
+                if self.locked {
+                    self.enforce_rot();
+                }
                 return;
             }
         };
+        if self.locked {
+            self.last_safety_tasks = Some(Instant::now());
+        }
 
         let top = match parse::top_fullscreen(&tasks) {
             Some(t) => t,
@@ -1807,7 +2352,7 @@ impl Daemon {
                     // 被状态栏/悬浮通知/来电遮挡：把被遮挡的任务当作当前前台继续判断，
                     // 这样「从状态栏直接进游戏」也能正常锁上，已锁定时则保持不动。
                     self.unknown_rounds = 0;
-            self.unknown_since = None;
+                    self.unknown_since = None;
                     // 节流：每 5 秒最多一条。原来每轮都打，几十行刷屏。
                     let should_log = self
                         .last_obj_log
@@ -1826,6 +2371,9 @@ impl Daemon {
                     return;
                 }
                 self.on_unknown("无全屏任务");
+                if self.locked {
+                    self.enforce_rot();
+                }
                 return;
             }
         };
@@ -2016,9 +2564,17 @@ impl Daemon {
                 self.window_hold = false;
                 self.cmd.log.say(&format!("unlocked:{} (回到桌面)", old));
             }
-            // 回桌面必须清掉 per-UID 覆盖，否则 1039 会把桌面也限在那个帧率
+            // 回桌面必须清掉 per-UID 覆盖，否则 1039 会把桌面也限在那个帧率；
+            // 没有全局强锁时顺带退出 SF backdoor 并还原刷新率设置。
             self.fg_game_uid = None;
-            self.clear_uid_override();
+            if self.force_fps <= 0 {
+                self.release_fps_engine("回到桌面");
+            } else {
+                self.clear_uid_override();
+            }
+            self.leave_suspect_since = None;
+            self.last_safety_tasks = None;
+            self.last_idle_tasks = Some(Instant::now());
             self.unknown_rounds = 0;
             self.unknown_since = None;
             self.debug_line(&pkg, 0, false, 0);
@@ -2150,12 +2706,20 @@ impl Daemon {
                         self.locked = true;
                         self.locked_pkg = pkg.clone();
                         self.pending_since = None;
+                        self.last_safety_tasks = Some(now);
+                        self.last_idle_tasks = None;
+                        self.leave_suspect_since = None;
                     }
                 } else {
                     self.pending_since = None;
                 }
-                // 全局强锁优先：开了就不按游戏配置另外锁（tick 开头已压住全局档位）
-                if self.force_fps <= 0 {
+                // 全局强锁优先：开了就不按游戏配置另外锁（tick 开头已压住全局档位）；
+                // 这里再走一次引擎是为了把刚拿到的游戏 uid 立刻下发 1039。
+                if self.force_fps > 0 {
+                    let diehot = self.force_mode == "diehot";
+                    let fg_uid = if uid > 0 { Some(uid) } else { None };
+                    self.enforce_fps_engine(self.force_fps, diehot, fg_uid);
+                } else {
                     self.apply_fps(fps);
                 }
                 // 只在**真正锁定后**才动 acc。
@@ -2181,9 +2745,16 @@ impl Daemon {
                     self.cmd.log.say(&format!("unlocked:{} (离开游戏)", p));
                 }
                 self.fg_game_uid = None;
-                self.clear_uid_override();
+                if self.force_fps <= 0 {
+                    self.release_fps_engine("离开游戏");
+                } else {
+                    self.clear_uid_override();
+                }
+                self.leave_suspect_since = None;
+                self.last_safety_tasks = None;
+                self.last_idle_tasks = Some(Instant::now());
                 self.unknown_rounds = 0;
-            self.unknown_since = None;
+                self.unknown_since = None;
                 self.debug_line(&pkg, 0, false, 0);
             }
         }
@@ -2228,6 +2799,13 @@ impl Daemon {
             self.apply_unlock();
             self.locked = false;
             self.locked_pkg.clear();
+            self.fg_game_uid = None;
+            if self.force_fps <= 0 {
+                self.release_fps_engine(why);
+            }
+            self.leave_suspect_since = None;
+            self.last_safety_tasks = None;
+            self.last_idle_tasks = Some(Instant::now());
             self.cmd.log.say(&format!("unlocked:{} ({})", p, why));
             self.unknown_rounds = 0;
             self.unknown_since = None;
@@ -2411,6 +2989,13 @@ fn run_worker() {
     loop {
         if module_gone() {
             d.cmd.log.say("模块已禁用/卸载，lockd 退出");
+            // 退出前把强锁帧率/刷新率设置/云控冻结全部还原，避免模块停掉后屏幕被卡在旧模式
+            d.release_fps_engine("模块禁用/卸载");
+            d.sync_cloud_guard(false);
+            if d.locked {
+                d.apply_unlock();
+                d.locked = false;
+            }
             return;
         }
         let beat_due = d
