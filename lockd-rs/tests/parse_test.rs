@@ -176,3 +176,39 @@ Task display areas in top down Z order
     assert!(parse::top_fullscreen(&tasks).is_none());
     assert!(parse::obscured_fullscreen(&tasks).is_none(), "visible=false 不是遮挡");
 }
+
+
+#[test]
+fn 小窗任务即使头部标全屏也不算全屏() {
+    let dump = "\
+Display #0 (activities from top to bottom):
+  * Task{1 #11 type=standard A=10111:com.game U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}
+    mLastNonFullscreenBounds=Rect(289, 719 - 868, 1875)
+    * Hist  #0: ActivityRecord{aaa u0 com.game/.Main t11}
+      mLastReportedActivityWindowInfo=ActivityWindowInfo{isEmbedded=false, taskBounds=Rect(120, 420 - 820, 980)}
+      CurrentConfiguration={1.0 winConfig={ mBounds=Rect(120, 420 - 820, 980) mMaxBounds=Rect(0, 0 - 1156, 2510) mWindowingMode=fullscreen }}
+  * Task{2 #1 type=home I=com.miui.home/.launcher U=0 visible=true visibleRequested=true mode=fullscreen translucent=true sz=1}
+    mLastReportedActivityWindowInfo=ActivityWindowInfo{isEmbedded=false, taskBounds=Rect(0, 0 - 1156, 2510)}
+    CurrentConfiguration={1.0 winConfig={ mBounds=Rect(0, 0 - 1156, 2510) mMaxBounds=Rect(0, 0 - 1156, 2510) mWindowingMode=fullscreen }}
+Task display areas in top down Z order
+";
+    let tasks = parse::parse_tasks(dump);
+    let game = tasks.iter().find(|t| t.pkg == "com.game").unwrap();
+    assert!(!game.mode_fullscreen, "小窗 bounds 应判为非全屏");
+    assert_eq!(parse::top_fullscreen(&tasks).unwrap().pkg, "com.miui.home");
+    assert!(parse::obscured_fullscreen(&tasks).is_none());
+}
+
+#[test]
+fn 配置里的freeform模式不算全屏() {
+    let dump = "\
+Display #0 (activities from top to bottom):
+  * Task{1 #11 type=standard A=10111:com.game U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}
+    * Hist  #0: ActivityRecord{aaa u0 com.game/.Main t11}
+      CurrentConfiguration={1.0 winConfig={ mBounds=Rect(0, 0 - 1156, 2510) mWindowingMode=freeform }}
+Task display areas in top down Z order
+";
+    let tasks = parse::parse_tasks(dump);
+    assert!(!tasks[0].mode_fullscreen);
+    assert!(parse::top_fullscreen(&tasks).is_none());
+}

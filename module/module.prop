@@ -1,7 +1,7 @@
 id=axn_lock
 name=Hyper Axn
-version=v1.11.3
-versionCode=11103
+version=v1.11.4
+versionCode=11104
 author=李桑乂
 description=游戏方向锁定、WebUI 管理、看门狗守护、免重启热重载。
 updateJson=https://raw.githubusercontent.com/LNP100623/Axn/main/update.json

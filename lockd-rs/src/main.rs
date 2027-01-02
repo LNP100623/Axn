@@ -96,11 +96,12 @@ const TASKS_IDLE_FALLBACK_MS: u64 = 15000;
 const TASKS_MIN_GAP_MS: u64 = 1000;
 /// oom_score_adj <= 100 视为前台/可见（TOP_APP=0，VISIBLE_APP=100）。
 const PROC_ADJ_TOP_MAX: i32 = 100;
+const PROC_ADJ_CACHED_MIN: i32 = 700;
 /// 检测到前台游戏进程优先级掉下去后，连续确认多久（毫秒）直接释放，不再等 dumpsys
 const LEAVE_CONFIRM_MS: u64 = 150;
 
 /// 二进制版本（写进启动日志，与 module.prop 对齐）
-const VERSION: &str = "v1.11.3";
+const VERSION: &str = "v1.11.4";
 /// worker 心跳文件：每 30 秒写一次，supervisor 用它判断 worker 是否卡死
 const BEAT: &str = "/data/adb/rotate_lock_right/.beat";
 const BEAT_EVERY_MS: u64 = 30000;
@@ -450,6 +451,7 @@ struct Daemon {
     last_idle_tasks: Option<Instant>,
     /// 锁定状态里，/proc 显示前台游戏进程 adj 已掉下去的起始时刻
     leave_suspect_since: Option<Instant>,
+    recover_relock: bool,
     /// 已配置游戏包名对应的 UID 集合（/proc 廉价探测用）
     game_uids: std::collections::HashSet<i32>,
     game_uids_at: Option<Instant>,
@@ -492,6 +494,7 @@ impl Daemon {
             last_safety_tasks: None,
             last_idle_tasks: None,
             leave_suspect_since: None,
+            recover_relock: false,
             game_uids: std::collections::HashSet::new(),
             game_uids_at: None,
         }
@@ -1439,13 +1442,6 @@ impl Daemon {
     /// 不要无条件复位：没锁定过就写这些命令，会把用户自己开的方向锁也关掉。
     fn cleanup_stale_lock(&mut self) {
         let has_stale = std::path::Path::new(LOCK_STALE).exists();
-        // 除了 LOCK_STALE，还要看系统里实际残留的 fixed 开关。
-        //
-        // 这个标记只在 `rebuild_lock` 写完 fixed 后才落，进程在
-        // `wm fixed-to-user-rotation enabled` 与写标记之间的几十毫秒里被杀，
-        // 就不会留下标记 —— 但系统那边 fixed 确实开着，屏幕被钉死。
-        // 只看标记的话这种残留永远清不掉，用户遇到的就是「一打开游戏
-        // 就是竖屏、怎么点都不转」。
         let fixed_on = self.is_fixed_to_user_rotation_on();
         if !has_stale && !fixed_on {
             return;
@@ -1455,12 +1451,15 @@ impl Daemon {
             .unwrap_or_default();
         self.cmd
             .run("/system/bin/wm", &["fixed-to-user-rotation", "default"]);
-        // 不能再写 `reset`：Android 13 的 wm 只认 true/1/false/0，传 reset 直接
-        // rc=255 且值原样保留（xaga 上就是这样把 ignore 卡死在 true）。
         self.cmd
             .run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
-        // 自动旋转还回去：尊重「退出后保持方向锁定」开关，避免开机/重启守护
-        // 把用户原本关闭的自动旋转强行打开。
+        let _ = self.cmd.settings_put_verified("user_rotation", "0");
+        self.cmd
+            .run("/system/bin/wm", &["user-rotation", "lock", "0"]);
+        let _ = self.cmd.run(
+            "/system/bin/settings",
+            &["put", "system", "user_rotation", "0"],
+        );
         let keep = std::path::Path::new(KEEP_LOCK_AFTER_EXIT).exists();
         if !keep {
             self.cmd.run(
@@ -1469,8 +1468,17 @@ impl Daemon {
             );
         }
         let _ = fs::remove_file(LOCK_STALE);
+        self.recover_relock = true;
+        self.applied_rot = 0;
+        self.rot_miss_rounds = 0;
+        self.last_rot_check = None;
+        self.locked = false;
+        self.locked_pkg.clear();
+        self.fg_game_uid = None;
+        self.pending_since = None;
+        self.pending_rot = None;
         self.cmd.log.say(&format!(
-            "清理遗留的方向锁（标记={} fixed={} 上次方向={}）",
+            "清理遗留的方向锁（标记={} fixed={} 上次方向={}），已回正",
             has_stale,
             fixed_on,
             if prev.is_empty() { "未知" } else { prev.as_str() }
@@ -1655,6 +1663,11 @@ impl Daemon {
             if let Some(uid) = self.fg_game_uid {
                 let min_adj = Self::proc_uid_min_adj(uid);
                 let still_top = min_adj.map(|v| v <= PROC_ADJ_TOP_MAX).unwrap_or(false);
+                let gone = match min_adj {
+                    None => true,
+                    Some(v) => v >= PROC_ADJ_CACHED_MIN,
+                };
+                let mut verify_tasks = false;
                 if still_top {
                     self.leave_suspect_since = None;
                 } else {
@@ -1665,30 +1678,39 @@ impl Daemon {
                         .leave_suspect_since
                         .map(|t| t.elapsed() >= Duration::from_millis(LEAVE_CONFIRM_MS))
                         .unwrap_or(false);
-                    if confirmed {
-                        // 游戏进程已连续掉出前台优先级：直接释放方向锁，省掉一次 dumpsys 和等待
-                        let p = self.locked_pkg.clone();
-                        self.apply_unlock();
-                        self.locked = false;
-                        self.locked_pkg.clear();
-                        self.window_hold = false;
-                        self.fg_game_uid = None;
-                        self.leave_suspect_since = None;
-                        self.last_safety_tasks = None;
-                        self.last_idle_tasks = Some(Instant::now());
-                        self.pending_since = None;
-                        self.pending_rot = None;
-                        self.unknown_rounds = 0;
-                        self.unknown_since = None;
-                        self.cmd.log.say(&format!("unlocked:{} (游戏退到后台)", p));
-                        return;
+                    if gone {
+                        if confirmed {
+                            let p = self.locked_pkg.clone();
+                            self.apply_unlock();
+                            self.locked = false;
+                            self.locked_pkg.clear();
+                            self.window_hold = false;
+                            self.fg_game_uid = None;
+                            self.leave_suspect_since = None;
+                            self.last_safety_tasks = None;
+                            self.last_idle_tasks = Some(Instant::now());
+                            self.pending_since = None;
+                            self.pending_rot = None;
+                            self.unknown_rounds = 0;
+                            self.unknown_since = None;
+                            self.cmd.log.say(&format!("unlocked:{} (游戏退到后台)", p));
+                            return;
+                        }
+                    } else {
+                        let gap_ok = self
+                            .last_tasks_query
+                            .map(|t| t.elapsed() >= Duration::from_millis(TASKS_MIN_GAP_MS))
+                            .unwrap_or(true);
+                        if confirmed && gap_ok {
+                            verify_tasks = true;
+                        }
                     }
                 }
                 let safety_due = self
                     .last_safety_tasks
                     .map(|t| t.elapsed() >= Duration::from_millis(TASKS_SAFETY_LOCKED_MS))
                     .unwrap_or(true);
-                need_tasks = safety_due;
+                need_tasks = verify_tasks || safety_due;
             } else {
                 need_tasks = self
                     .last_tasks_query
@@ -1971,6 +1993,7 @@ impl Daemon {
             self.last_idle_tasks = Some(Instant::now());
             self.unknown_rounds = 0;
             self.unknown_since = None;
+            self.recover_relock = false;
             self.debug_line(&pkg, 0, false);
             return;
         }
@@ -2083,7 +2106,9 @@ impl Daemon {
                             cur, want_rot
                         ));
                     }
-                    if landed || timeout {
+                    let recover_now = self.recover_relock;
+                    self.recover_relock = false;
+                    if recover_now || landed || timeout {
                         if timeout && !landed {
                             self.cmd.log.info(&format!(
                                 "等待超时（rot={:?} want={}），直接锁到目标方向",
@@ -2135,6 +2160,7 @@ impl Daemon {
                 self.last_idle_tasks = Some(Instant::now());
                 self.unknown_rounds = 0;
                 self.unknown_since = None;
+                self.recover_relock = false;
                 self.debug_line(&pkg, 0, false);
             }
         }

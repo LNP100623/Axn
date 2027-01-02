@@ -31,89 +31,182 @@ pub struct Task {
 ///   `Display: mDisplayId=0` 的，两种都接受
 /// - 缺 `mode=` 字段时按全屏处理（HyperOS 部分任务行不打印 mode）
 pub fn parse_tasks(dump: &str) -> Vec<Task> {
-    let mut tasks = Vec::new();
+    struct RawTask {
+        task: Task,
+        freeform: bool,
+        bounds: Option<(i32, i32, i32, i32)>,
+    }
+
+    fn parse_rect(s: &str) -> Option<(i32, i32, i32, i32)> {
+        let start = s.find("Rect(")? + 5;
+        let end = s[start..].find(')')? + start;
+        let nums: Vec<i32> = s[start..end]
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|x| !x.is_empty())
+            .filter_map(|x| x.parse::<i32>().ok())
+            .collect();
+        if nums.len() >= 4 {
+            Some((nums[0], nums[1], nums[2], nums[3]))
+        } else {
+            None
+        }
+    }
+
+    fn has_freeform(line: &str) -> bool {
+        let l = line.to_ascii_lowercase();
+        l.contains("mwindowingmode=freeform")
+            || l.contains("mode=freeform")
+            || l.contains("isfreeform=true")
+            || l.contains("miuifreeform")
+    }
+
+    let lines: Vec<&str> = dump.lines().collect();
+    let mut raws: Vec<RawTask> = Vec::new();
+    let mut cur: Option<RawTask> = None;
     let mut in_target = false;
-    for line in dump.lines() {
-        let is_top = line.contains("Display #0 (activities from top to bottom)")
-            || line.contains("Display #0 ");
-        if is_top && !in_target {
-            in_target = true;
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        idx += 1;
+
+        if !in_target {
+            let is_top = line.contains("Display #0 (activities from top to bottom)")
+                || line.contains("Display #0 ");
+            if is_top {
+                in_target = true;
+            }
             continue;
         }
-        if in_target && line.contains("Task display areas in top down Z order") {
+        if line.contains("Task display areas in top down Z order") {
             break;
         }
-        if !in_target {
-            continue;
-        }
+
         let t = line.trim_start();
-        if !t.starts_with("* Task{") {
+        if t.starts_with("* Task{") {
+            if let Some(r) = cur.take() {
+                raws.push(r);
+            }
+            let body = match t.find('{') {
+                Some(i) => &t[i + 1..],
+                None => continue,
+            };
+            let body = body.trim_end_matches('}');
+
+            let mut id = String::new();
+            let mut pkg = String::new();
+            let mut user = -1i32;
+            let mut uid = 0i32;
+            let mut visible = false;
+            let mut visible_req = false;
+            let mut fullscreen = true;
+            let mut ty = String::new();
+
+            for tok in body.split_whitespace() {
+                if let Some(v) = tok.strip_prefix('#') {
+                    id = v.to_string();
+                } else if let Some(v) = tok.strip_prefix("A=") {
+                    if let Some((u, p)) = v.split_once(':') {
+                        if pkg.is_empty() {
+                            pkg = p.to_string();
+                        }
+                        if let Ok(n) = u.parse::<i32>() {
+                            uid = n;
+                        }
+                    }
+                } else if let Some(v) = tok.strip_prefix("I=") {
+                    if pkg.is_empty() {
+                        if let Some((p, _)) = v.split_once('/') {
+                            pkg = p.to_string();
+                        }
+                    }
+                } else if let Some(v) = tok.strip_prefix("U=") {
+                    user = v.parse::<i32>().unwrap_or(-1);
+                } else if tok == "visible=true" {
+                    visible = true;
+                } else if tok == "visibleRequested=false" {
+                    visible_req = false;
+                } else if tok == "visibleRequested=true" {
+                    visible_req = true;
+                } else if let Some(v) = tok.strip_prefix("mode=") {
+                    fullscreen = v == "fullscreen";
+                } else if let Some(v) = tok.strip_prefix("type=") {
+                    ty = v.to_string();
+                }
+            }
+            if pkg.is_empty() {
+                continue;
+            }
+            cur = Some(RawTask {
+                task: Task {
+                    id,
+                    pkg,
+                    user,
+                    uid,
+                    visible,
+                    visible_req,
+                    mode_fullscreen: fullscreen,
+                    ty,
+                },
+                freeform: has_freeform(line),
+                bounds: None,
+            });
             continue;
         }
-        let body = match t.find('{') {
-            Some(i) => &t[i + 1..],
-            None => continue,
-        };
-        let body = body.trim_end_matches('}');
 
-        let mut id = String::new();
-        let mut pkg = String::new();
-        let mut user = -1i32;
-        let mut uid = 0i32;
-        let mut visible = false;
-        let mut visible_req = false;
-        // 缺省按全屏：HyperOS 上多数 Task 行不打 mode=
-        let mut fullscreen = true;
-        let mut ty = String::new();
-
-        for tok in body.split_whitespace() {
-            if let Some(v) = tok.strip_prefix('#') {
-                id = v.to_string();
-            } else if let Some(v) = tok.strip_prefix("A=") {
-                // A=<uid>:<pkg>
-                if let Some((u, p)) = v.split_once(':') {
-                    if pkg.is_empty() {
-                        pkg = p.to_string();
-                    }
-                    if let Ok(n) = u.parse::<i32>() {
-                        uid = n;
+        if let Some(r) = cur.as_mut() {
+            if has_freeform(line) {
+                r.freeform = true;
+            }
+            if r.bounds.is_none() {
+                if let Some(pos) = line.find("taskBounds=Rect(") {
+                    r.bounds = parse_rect(&line[pos..]);
+                } else if line.contains("CurrentConfiguration=") {
+                    if let Some(pos) = line.find("mBounds=Rect(") {
+                        r.bounds = parse_rect(&line[pos..]);
                     }
                 }
-            } else if let Some(v) = tok.strip_prefix("I=") {
-                // I=<pkg>/<Activity> —— 小米桌面只给这种，没有 A=
-                if pkg.is_empty() {
-                    if let Some((p, _)) = v.split_once('/') {
-                        pkg = p.to_string();
-                    }
-                }
-            } else if let Some(v) = tok.strip_prefix("U=") {
-                user = v.parse::<i32>().unwrap_or(-1);
-            } else if tok == "visible=true" {
-                visible = true;
-            } else if tok == "visibleRequested=false" {
-                visible_req = false;
-            } else if tok == "visibleRequested=true" {
-                visible_req = true;
-            } else if let Some(v) = tok.strip_prefix("mode=") {
-                fullscreen = v == "fullscreen";
-            } else if let Some(v) = tok.strip_prefix("type=") {
-                ty = v.to_string();
             }
         }
+    }
+    if let Some(r) = cur.take() {
+        raws.push(r);
+    }
 
-        if pkg.is_empty() {
-            continue;
+    let mut max_w = 0i32;
+    let mut max_h = 0i32;
+    let mut max_area = 0i64;
+    for r in &raws {
+        if let Some((l, t, rr, b)) = r.bounds {
+            let w = (rr - l).abs();
+            let h = (b - t).abs();
+            if w > 0 && h > 0 {
+                max_w = max_w.max(w);
+                max_h = max_h.max(h);
+                max_area = max_area.max(w as i64 * h as i64);
+            }
         }
-        tasks.push(Task {
-            id,
-            pkg,
-            user,
-            uid,
-            visible,
-            visible_req,
-            mode_fullscreen: fullscreen,
-            ty,
-        });
+    }
+
+    let mut tasks = Vec::with_capacity(raws.len());
+    for mut r in raws {
+        if r.freeform {
+            r.task.mode_fullscreen = false;
+        }
+        if r.task.mode_fullscreen {
+            if let Some((l, t, rr, b)) = r.bounds {
+                let w = (rr - l).abs();
+                let h = (b - t).abs();
+                if w > 0 && h > 0 && max_w > 0 && max_h > 0 {
+                    let both_small = w * 10 <= max_w * 9 && h * 10 <= max_h * 9;
+                    let area_small = (w as i64 * h as i64) * 10 < max_area * 6;
+                    if both_small || area_small {
+                        r.task.mode_fullscreen = false;
+                    }
+                }
+            }
+        }
+        tasks.push(r.task);
     }
     tasks
 }
