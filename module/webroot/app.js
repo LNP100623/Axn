@@ -5,10 +5,6 @@
   var DATA_DIR = '/data/adb/rotate_lock_right';
   var P = {
     GAMES_CONF: DATA_DIR + '/games.conf',
-    DEFAULT_FPS: DATA_DIR + '/default_fps',
-    FORCE_FPS: DATA_DIR + '/force_fps',
-    FPS_MODE: DATA_DIR + '/fps_mode',
-    CLOUD_GUARD_OFF: DATA_DIR + '/.cloud_guard_off',
     MANUAL_LOCK: DATA_DIR + '/manual_lock',
     LOCK_ENABLED: DATA_DIR + '/.lock_enabled',
     AUTO_RESOLUTION: DATA_DIR + '/.auto_resolution',
@@ -30,7 +26,7 @@
 
   var DIRECTION_NAMES = ['竖屏', '横屏', '反向竖屏', '反向横屏'];
   var DIRECTION_HINTS = ['充电口朝下，正常竖持', '充电口朝右，正常横持', '充电口朝上，倒着竖持', '充电口朝左，反向横持'];
-  var GAMES_HEADER = '# 包名 方向(0=竖屏 1=横屏 2=反向竖屏 3=反向横屏) 档位(0=全局默认) userId(-1=所有用户)';
+  var GAMES_HEADER = '# 包名 方向(0=竖屏 1=横屏 2=反向竖屏 3=反向横屏) userId(-1=所有用户)';
   var LOG_MAX_LINES = 1200;
 
   var ABOUT_AUTHOR = '李桑乂';
@@ -137,15 +133,9 @@
       lockEnabled: false,
       keepOrientLock: false,
       debug: false,
-      defaultFps: 0,
-      forceFps: 0,
-      fpsDiehot: false,
-      cloudGuard: true,
-      supportedFps: [],
       games: [],
       lockedPkg: null,
       rotation: null,
-      refreshRate: null,
       lockdUptime: null
     };
   }
@@ -174,6 +164,7 @@
   var snackTimer = null;
   var gamesQueue = Promise.resolve();
   var versionCheckBusy = false;
+  var versionUi = { text: '发现新版本将强制下载安装并热重载' };
 
   var U = {
     phase: 'checking',
@@ -365,9 +356,8 @@
       var dir = toIntOrNull(f[1]);
       if (dir === null) continue;
       var dirOk = (dir >= 0 && dir <= 3) ? dir : 1;
-      var fps = f.length > 2 ? toIntOrNull(f[2]) : null;
-      var uid = f.length > 3 ? toIntOrNull(f[3]) : null;
-      out.push({ pkg: f[0], direction: dirOk, fps: fps === null ? 0 : fps, userId: uid === null ? -1 : uid });
+      var uid = f.length >= 4 ? toIntOrNull(f[3]) : (f.length === 3 ? toIntOrNull(f[2]) : null);
+      out.push({ pkg: f[0], direction: dirOk, userId: uid === null ? -1 : uid });
     }
     return out;
   }
@@ -417,7 +407,7 @@
   async function saveGames(list) {
     var body = GAMES_HEADER + '\n';
     for (var i = 0; i < list.length; i++) {
-      body += list[i].pkg + ' ' + list[i].direction + ' ' + list[i].fps + ' ' + list[i].userId + '\n';
+      body += list[i].pkg + ' ' + list[i].direction + ' ' + list[i].userId + '\n';
     }
     return writeTextAtomic(P.GAMES_CONF, body);
   }
@@ -510,14 +500,6 @@
       'echo ==LOCK==; test -f ' + P.LOCK_ENABLED + ' && echo yes; ' +
       'echo ==KEEP==; test -f ' + P.KEEP_ORIENT_LOCK + ' && echo yes; ' +
       'echo ==DEBUG==; test -f ' + P.DEBUG_FLAG + ' && echo yes; ' +
-      'echo ==FPS==; test ! -e ' + P.DEFAULT_FPS + ' || cat ' + P.DEFAULT_FPS + '; ' +
-      'echo ==FORCE_FPS==; test ! -e ' + P.FORCE_FPS + ' || cat ' + P.FORCE_FPS + '; ' +
-      'echo ==FPS_MODE==; test ! -e ' + P.FPS_MODE + ' || cat ' + P.FPS_MODE + '; ' +
-      'echo ==CLOUD_OFF==; test -f ' + P.CLOUD_GUARD_OFF + ' && echo yes; ' +
-      // SurfaceFlinger 只 dump 一次：原来一次刷新要拉起 3 次全量 dumpsys SF。
-      'SF=$(dumpsys SurfaceFlinger 2>/dev/null); ' +
-      "echo ==SFACTIVE==; printf '%s\\n' \"$SF\" | grep -m1 -oE 'activeMode=\\{id=[0-9]+|activeModeId=[0-9]+'; " +
-      "echo ==SFMODES==; printf '%s\\n' \"$SF\" | grep -E 'vsyncRate=|refreshRate=' | head -40; " +
       "echo ==ROT==; dumpsys window displays 2>/dev/null | grep -m1 -o 'mCurrentRotation=ROTATION_[0-9]*'; " +
       "echo ==LOCKED==; tail -n 200 " + P.ROTATE_LOG + " 2>/dev/null | grep -aE 'locked:|unlocked' | tail -1; " +
       'echo ==GAMES==; test ! -e ' + P.GAMES_CONF + ' || cat ' + P.GAMES_CONF;
@@ -534,22 +516,6 @@
     st.lockEnabled = sec.LOCK === 'yes';
     st.keepOrientLock = sec.KEEP === 'yes';
     st.debug = sec.DEBUG === 'yes';
-    var df = toIntOrNull((sec.FPS || '').trim());
-    st.defaultFps = df === null ? 0 : df;
-    var ff = toIntOrNull((sec.FORCE_FPS || '').trim());
-    st.forceFps = ff === null ? 0 : ff;
-    st.fpsDiehot = (sec.FPS_MODE || '').trim() === 'diehot';
-    st.cloudGuard = sec.CLOUD_OFF !== 'yes';
-
-    var sfModes = parseSfModes((sec.SFMODES || '') + '\n' + (sec.SFACTIVE || ''));
-    var sup = [];
-    var supSeen = {};
-    for (var i = 0; i < sfModes.length; i++) {
-      var f = Math.round(sfModes[i].rate);
-      if (f > 0 && !supSeen[f]) { supSeen[f] = true; sup.push(f); }
-    }
-    st.supportedFps = sup;
-
     st.games = parseGames(sec.GAMES || '');
 
     var lastEvent = (sec.LOCKED || '').trim();
@@ -566,12 +532,6 @@
       rot = rot.split('=').slice(1).join('=').trim();
       if (rot) st.rotation = rot;
     }
-    var activeId = parseSfActiveId(sec.SFACTIVE || '');
-    if (activeId !== null) {
-      for (var q = 0; q < sfModes.length; q++) {
-        if (sfModes[q].id === activeId) { st.refreshRate = String(sfModes[q].rate); break; }
-      }
-    }
     var up = (sec.UPTIME || '').trim();
     st.lockdUptime = up || null;
     return st;
@@ -585,54 +545,6 @@
       case 'ROTATION_270': return '横屏（充电口朝左）';
       default: return '未知';
     }
-  }
-
-  function fmtRate(raw) {
-    var n = parseFloat(raw);
-    if (!isFinite(n)) return String(raw);
-    if (n % 1 === 0) return Math.trunc(n) + ' Hz';
-    return n.toFixed(1) + ' Hz';
-  }
-
-  // 解析 `dumpsys SurfaceFlinger` 的档位行，兼容两代格式：
-  //   Android 14+：{id=0, hwcId=0, ..., vsyncRate=120.00, ...}
-  //   Android 13 ：{id=0, hwcId=0, resolution=1080x2400, refreshRate=120.00, dpi=.., group=0}
-  // 旧版只认 vsyncRate=，在 Android 13（如 xaga）上整段解析为空。
-  function parseSfModes(text) {
-    var out = [];
-    var lines = String(text || '').split('\n');
-    for (var i = 0; i < lines.length; i++) {
-      var l = lines[i];
-      var rateKey = null;
-      if (l.indexOf('vsyncRate=') >= 0 && l.indexOf('id=') >= 0) rateKey = 'vsyncRate=';
-      else if (l.indexOf('refreshRate=') >= 0 && l.indexOf('hwcId=') >= 0) rateKey = 'refreshRate=';
-      if (!rateKey) continue;
-      var mi = l.match(/\bid=(\d+)/);
-      if (!mi) continue;
-      var rest = l.split(rateKey)[1] || '';
-      var mr = rest.match(/^\s*([0-9.]+)/);
-      if (!mr) continue;
-      var id = parseInt(mi[1], 10);
-      var rate = parseFloat(mr[1]);
-      if (isNaN(id) || !isFinite(rate)) continue;
-      var dup = false;
-      for (var k = 0; k < out.length; k++) if (out[k].id === id && out[k].rate === rate) { dup = true; break; }
-      if (!dup) out.push({ id: id, rate: rate });
-    }
-    out.sort(function (a, b) { return b.rate - a.rate; });
-    return out;
-  }
-
-  // 当前生效的 display mode id：
-  //   Android 14+：activeMode={id=N, ...}
-  //   Android 13 ：activeModeId=N
-  function parseSfActiveId(text) {
-    var lines = String(text || '').split('\n');
-    for (var i = 0; i < lines.length; i++) {
-      var m = lines[i].match(/activeMode=\{id=(\d+)/) || lines[i].match(/activeModeId=(\d+)/);
-      if (m) return parseInt(m[1], 10);
-    }
-    return null;
   }
 
   function shortPkg(pkg) {
@@ -688,10 +600,9 @@
 
   function gameRowHtml(g) {
     var dirText = DIRECTION_NAMES[g.direction] || '未知';
-    var fpsText = g.fps > 0 ? (g.fps + 'Hz') : '跟随全局';
     var userText = g.userId === 0 ? '主空间' : (g.userId > 0 ? ('分身 ' + g.userId) : '全部用户');
     return '<div class="card"><div class="row"><div class="row-main"><div class="t-title">' + esc(g.pkg) + '</div>' +
-      '<div class="t-summary">' + esc(dirText + ' · ' + fpsText + ' · ' + userText) + '</div></div></div></div>';
+      '<div class="t-summary">' + esc(dirText + ' · ' + userText) + '</div></div></div></div>';
   }
 
   function homeHtml() {
@@ -715,35 +626,10 @@
     if (st.lockdUptime) h += statusRow('已运行', st.lockdUptime);
     h += statusRow('当前锁定', st.lockedPkg ? shortPkg(st.lockedPkg) : '未锁定');
     h += statusRow('屏幕方向', rotationText(st.rotation));
-    h += statusRow('刷新率', st.refreshRate ? fmtRate(st.refreshRate) : '未知');
-    h += statusRow('全局档位', st.defaultFps > 0 ? (st.defaultFps + ' Hz') : '跟随系统');
     if (st.installed) {
       h += '<div class="status-actions"><button class="text-btn" data-action="refresh-home">刷新</button><button class="text-btn" data-action="restart-lockd">重启守护</button></div>';
     }
     h += '</div>';
-
-    h += '<div class="group-title">强锁帧率</div>';
-    h += '<div class="card">' + toggleRow('强制锁帧',
-      st.forceFps > 0 ? ('已开启：硬锁显示模式 + 写入系统刷新率设置，被改低/重置会立刻压回 ' + st.forceFps + ' Hz') : '关闭时不干预刷新率（游戏内仍按各自配置锁）',
-      st.forceFps > 0, 'toggle-force-fps') + '</div>';
-
-    if (st.forceFps > 0) {
-      var opts = (st.supportedFps && st.supportedFps.length > 0) ? st.supportedFps : [120, 90, 60];
-      h += '<div class="card"><div class="fps-chooser">';
-      for (var i = 0; i < opts.length; i++) {
-        var f = opts[i];
-        h += '<button class="fps-opt ' + (f === st.forceFps ? 'active' : '') + '" data-action="set-force-fps" data-fps="' + f + '">' + f + '</button>';
-      }
-      h += '</div></div>';
-      h += '<div class="card">' + toggleRow('烫死机主不掉帧',
-        st.fpsDiehot ? '不管温度与系统降频，每 1.2 秒无条件重压一次，并定期回读核验' : '正常：每 4 秒重压一次 + 被改低/60 秒核验压回',
-        !!st.fpsDiehot, 'toggle-diehot') + '</div>';
-    }
-    if (st.installed) {
-      h += '<div class="card">' + toggleRow('小米云控压制',
-        st.cloudGuard ? '强锁/游戏锁帧生效时冻结 Joyose 云控限帧；关闭或卸载自动恢复' : '已关闭：不冻结 Joyose，仅靠 1035/刷新率设置硬锁',
-        !!st.cloudGuard, 'toggle-cloud-guard') + '</div>';
-    }
 
     if (st.games && st.games.length > 0) {
       h += '<div class="group-title">已配置游戏（' + st.games.length + '）</div>';
@@ -933,9 +819,8 @@
 
   function describeDirection(g, userLabel) {
     var dir = DIRECTION_NAMES[g.direction] || '未知';
-    var fps = g.fps > 0 ? (g.fps + 'Hz') : '跟随全局';
     var who = userLabel || (g.userId >= 0 ? ('用户 ' + g.userId) : '全部用户');
-    return who + ' · ' + dir + ' · ' + fps + ' · ' + g.pkg;
+    return who + ' · ' + dir + ' · ' + g.pkg;
   }
 
   function appIconHtml(entry) {
@@ -1075,7 +960,7 @@
     h += '<div class="scroll">';
     h += '<div class="card log-card">' +
       '<div class="t-title">导出诊断包</div>' +
-      '<div class="t-summary" style="margin-top:4px">一次收集设备信息、方向与帧率状态、配置和最近日志，并自动附上能看出来的问题。报障只发这一个文件就够。</div>' +
+      '<div class="t-summary" style="margin-top:4px">一次收集设备信息、方向状态、配置和最近日志，并自动附上能看出来的问题。报障只发这一个文件就够。</div>' +
       '<div class="log-actions"><button class="text-btn" data-action="export-log"' + (S.exporting ? ' disabled' : '') + '>' + (S.exporting ? '正在导出…' : '导出到 Download/HyperAxn') + '</button></div>' +
       '</div>';
     if (!S.logLines || S.logLines.length === 0) {
@@ -1149,8 +1034,8 @@
     h += '<div class="group-title">更新</div>';
     h += '<div class="card"><div class="row clickable" data-action="check-new-version">' +
       '<div class="row-main"><div class="t-title">检测新版本</div>' +
-      '<div class="t-summary">发现新版本将强制下载安装最新版并热重载</div></div>' +
-      '<span class="link-row-arrow">›</span></div></div>';
+      '<div class="t-summary">' + esc(versionUi.text) + '</div></div>' +
+      '<span class="link-row-arrow">' + (versionCheckBusy ? '…' : '›') + '</span></div></div>';
 
     h += '<div class="group-title">其他</div>';
     h += '<div class="card"><div class="row clickable" data-action="open-about">' +
@@ -1286,59 +1171,6 @@
     showMessage(S.state.lockdRunning ? '守护进程已重启' : '重启失败，请查看日志');
   }
 
-  async function setForceFps(fps) {
-    if (!ensureRoot()) return;
-    var ok = false;
-    try {
-      if (fps <= 0) {
-        await exec("rm -f '" + P.FORCE_FPS + "'");
-        var r = await exec("test ! -e '" + P.FORCE_FPS + "' && echo gone");
-        ok = r.stdout.trim() === 'gone';
-      } else {
-        await exec("mkdir -p '" + DATA_DIR + "'; echo " + fps + " > '" + P.FORCE_FPS + "'");
-        var r2 = await exec("cat '" + P.FORCE_FPS + "' 2>/dev/null");
-        ok = toIntOrNull(r2.stdout.trim()) === fps;
-      }
-    } catch (e) {}
-    if (!ok) showMessage('强锁帧率写入失败');
-    await refreshState();
-  }
-
-  async function setFpsDiehot(diehot) {
-    if (!ensureRoot()) return;
-    var ok = false;
-    try {
-      if (diehot) {
-        await exec("mkdir -p '" + DATA_DIR + "'; echo diehot > '" + P.FPS_MODE + "'");
-        var r = await exec("cat '" + P.FPS_MODE + "' 2>/dev/null");
-        ok = r.stdout.trim() === 'diehot';
-      } else {
-        await exec("rm -f '" + P.FPS_MODE + "'");
-        var r2 = await exec("test ! -e '" + P.FPS_MODE + "' && echo gone");
-        ok = r2.stdout.trim() === 'gone';
-      }
-    } catch (e) {}
-    if (!ok) showMessage('强锁模式写入失败');
-    await refreshState();
-  }
-
-  async function toggleCloudGuard(on) {
-    if (!ensureRoot()) return;
-    var ok = false;
-    try {
-      if (on) {
-        await exec("rm -f '" + P.CLOUD_GUARD_OFF + "'");
-      } else {
-        await exec("mkdir -p '" + DATA_DIR + "'; touch '" + P.CLOUD_GUARD_OFF + "'");
-      }
-      var chk = await exec("test -f '" + P.CLOUD_GUARD_OFF + "' && echo yes");
-      var exists = chk.stdout.trim() === 'yes';
-      ok = exists === !on;
-    } catch (e) {}
-    if (!ok) showMessage('小米云控压制设置写入失败');
-    await refreshState();
-  }
-
   function installedUsersOf(pkg) {
     var list = (S.apps && S.apps.apps) || [];
     var out = [];
@@ -1372,7 +1204,7 @@
   function pickApp(pkg, uid) {
     mutateGames('添加 ' + pkg, function (current) {
       if (configFor(current, pkg, uid)) return null;
-      return current.concat([{ pkg: pkg, direction: 3, fps: 0, userId: uid }]);
+      return current.concat([{ pkg: pkg, direction: 3, userId: uid }]);
     });
   }
 
@@ -1390,7 +1222,7 @@
       if (!wildcard) return null;
       var rest = current.filter(function (g) { return g !== wildcard; });
       return rest.concat(others.map(function (u) {
-        return { pkg: wildcard.pkg, direction: wildcard.direction, fps: wildcard.fps, userId: u };
+        return { pkg: wildcard.pkg, direction: wildcard.direction, userId: u };
       }));
     });
   }
@@ -1404,13 +1236,13 @@
       if (hasOwn) {
         return current.map(function (g) {
           if (g.pkg === pkg && g.userId === uid) {
-            return { pkg: g.pkg, direction: direction, fps: g.fps, userId: g.userId };
+            return { pkg: g.pkg, direction: direction, userId: g.userId };
           }
           return g;
         });
       }
       var c = configFor(current, pkg, uid);
-      if (c) return current.concat([{ pkg: c.pkg, direction: direction, fps: c.fps, userId: uid }]);
+      if (c) return current.concat([{ pkg: c.pkg, direction: direction, userId: uid }]);
       return null;
     });
   }
@@ -1466,7 +1298,7 @@
     var pid = (sec.PID || '').trim();
     var settings = (sec.SETTINGS || '').split('\n').filter(function (l) { return l.trim() !== ''; });
     if (!pid) out.push('⚠ lockd 未运行：模块没起来，先在 KernelSU 里确认模块已启用并重启过。');
-    if (!dev.rooted) out.push('⚠ 当前 shell 拿不到 root：方向/帧率相关操作都需要 root 授权。');
+    if (!dev.rooted) out.push('⚠ 当前 shell 拿不到 root：方向锁定相关操作都需要 root 授权。');
     if (rot.indexOf('mIgnoreOrientationRequest=null') >= 0) {
       out.push('说明：本机 set-ignore-orientation-request 不可用（HyperOS 常见），lockd 会自动跳过它，改走 compat 反横屏 + fixed-to-user-rotation，属正常。');
     }
@@ -1475,16 +1307,6 @@
     }
     if (settings.length > 0 && settings[0].trim() === '1' && pid) {
       out.push('说明：accelerometer_rotation=1（自动旋转开），若正在游戏中可能被系统跟着重力转。');
-    }
-    var sf = sec.SFMODE || '';
-    var sfId = parseSfActiveId(sf);
-    if (sfId !== null) {
-      var sfModes = parseSfModes(sec.SFRAW || '');
-      var rateTxt = '';
-      for (var di = 0; di < sfModes.length; di++) {
-        if (sfModes[di].id === sfId) { rateTxt = '（' + fmtRate(sfModes[di].rate) + '）'; break; }
-      }
-      out.push('当前 display mode id=' + sfId + rateTxt + '，支持档位见上（Android 13 的 dump 用 refreshRate=/activeModeId=，已兼容）。');
     }
     if (dev.romFamily === 'Xiaomi/HyperOS') {
       out.push('提示：HyperOS 上应用硬声明 LANDSCAPE 时，普通 user-rotation 锁不住，lockd 靠 compat OVERRIDE_LANDSCAPE_ORIENTATION_TO_REVERSE_LANDSCAPE 翻转，该 compat 对已在运行的进程不生效，需重启游戏（lockd 启动时会预置）。');
@@ -1512,12 +1334,6 @@
       'echo ==WMSET==; wm get-ignore-orientation-request; ' +
       'echo ==SETTINGS==; settings get system accelerometer_rotation; ' +
       'settings get system user_rotation; ' +
-      // SurfaceFlinger 只 dump 一次（原来 3 次），兼容 Android 13 的 refreshRate=/activeModeId=
-      'SF=$(dumpsys SurfaceFlinger 2>/dev/null); ' +
-      "echo ==SFMODE==; printf '%s\\n' \"$SF\" | grep -m1 -oE 'activeMode=\\{id=[0-9]+|activeModeId=[0-9]+'; " +
-      "echo ==VSYNC==; printf '%s\\n' \"$SF\" | grep -oE '(vsyncRate|refreshRate)=[0-9.]+' | cut -d= -f2 | sort -rnu; " +
-      "echo ==SFRAW==; printf '%s\\n' \"$SF\" | grep -A30 'displayModes=' | head -32; " +
-      "echo ==BACKDOOR==; printf '%s\\n' \"$SF\" | grep -A4 'Backdoor=' | head -6; " +
       "echo ==FG==; dumpsys activity activities 2>/dev/null | grep -oE '\\* Task\\{[^}]*visible=true[^}]*' | head -3; " +
       'echo ==GAMES==; cat ' + P.GAMES_CONF + ' 2>/dev/null; ' +
       "echo ==ERRLOG==; tail -n " + LOG_MAX_LINES + ' ' + P.ROTATE_LOG + " 2>/dev/null | grep -aE '失败|错误|rc=[1-9]|顶掉|未转|compat|error|fail' | tail -60; " +
@@ -1550,17 +1366,6 @@
     P_('  wm get-ignore-orientation-request: ' + ((sec.WMSET || '').trim()));
     var settings = (sec.SETTINGS || '').split('\n').filter(function (l) { return l.trim() !== ''; });
     P_('  accelerometer_rotation=' + ((settings[0] || '?').trim()) + '  user_rotation=' + ((settings[1] || '?').trim()));
-    P_('');
-    P_('===== 帧率诊断 =====');
-    P_('  activeMode: ' + ((sec.SFMODE || '').trim()));
-    P_('  支持档位: ' + (sec.VSYNC || '').split('\n').filter(function (l) { return l.trim() !== ''; }).join(' / '));
-    var sfRaw = (sec.SFRAW || '').split('\n').filter(function (l) { return l.trim() !== ''; });
-    if (sfRaw.length > 0) {
-      P_('  SF 档位原始输出:');
-      sfRaw.forEach(function (l) { P_('    ' + l.trim()); });
-    }
-    P_('  per-UID 覆盖(Backdoor):');
-    (sec.BACKDOOR || '').split('\n').forEach(function (l) { if (l.trim() !== '') P_('    ' + l); });
     P_('');
     P_('===== 前台任务 =====');
     (sec.FG || '').split('\n').forEach(function (l) { if (l.trim() !== '') P_('  ' + l); });
@@ -1832,17 +1637,17 @@
     var safe = String(url).replace(/'/g, "'\\''");
     var script =
       'fetch_u() { ' +
-      'if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 5 --max-time 10 "$1" && return 0; fi; ' +
-      'if command -v wget >/dev/null 2>&1; then wget -q -T 10 -O - "$1" && return 0; fi; ' +
+      'if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 4 --max-time 8 "$1" && return 0; fi; ' +
+      'if command -v wget >/dev/null 2>&1; then wget -q -T 8 -O - "$1" && return 0; fi; ' +
       'for bb in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do ' +
-      '[ -x "$bb" ] && "$bb" wget -q -T 10 -O - "$1" && return 0; done; return 1; }; ' +
+      '[ -x "$bb" ] && "$bb" wget -q -T 8 -O - "$1" && return 0; done; return 1; }; ' +
       "fetch_u '" + safe + "'";
     return exec(script);
   }
 
   async function fetchUpdateJson(urls) {
     var tasks = urls.map(function (u) {
-      return fetchJsonTimeout(u, 7000).then(function (j) {
+      return fetchJsonTimeout(u, 5000).then(function (j) {
         if (!j || (!j.versionCode && !j.version)) throw new Error('bad update.json');
         return j;
       });
@@ -1850,7 +1655,7 @@
     try {
       return await Promise.any(tasks);
     } catch (e) {}
-    var fallbackUrls = urls.slice(0, 3);
+    var fallbackUrls = urls.slice(0, 2);
     for (var i = 0; i < fallbackUrls.length; i++) {
       try {
         var r = await shellFetchUpdate(fallbackUrls[i]);
@@ -1889,7 +1694,7 @@
           U.phase = 'reloaded';
           renderGate();
           setTimeout(function () { try { location.reload(); } catch (e) { exitWebUi(); } }, 1000);
-          return;
+          return 'updating';
         }
         // 热重载失败：继续走正常检查，通常会落到「已安装，重启后生效」
       }
@@ -1907,28 +1712,27 @@
         if (pendingCode !== null && pendingCode >= remoteCode) {
           U.phase = 'installed';
           renderGate();
-          return;
+          return 'installed';
         }
         U.phase = 'available';
         renderGate();
         if (manual) {
           // 设置页手动「检测新版本」：找到新版就直接强制下载、安装并热重载
           await doUpdate();
+          return 'updating';
         }
-        return;
+        return 'available';
       }
       U.phase = 'none';
       renderGate();
-      if (manual) showMessage('已是最新版本' + (localVer ? ' ' + localVer : ''));
+      if (manual) return 'latest';
     } catch (e) {
-      if (manual) {
-        showMessage('检测新版本失败：' + ((e && e.message) ? e.message : '无法连接更新服务器'));
-        return;
-      }
+      if (manual) throw e;
       U.phase = 'check_failed';
       U.error = (e && e.message) ? e.message : '无法连接更新服务器';
       renderGate();
     }
+    return 'latest';
   }
 
   function buildDownloadScript(url) {
@@ -2147,14 +1951,6 @@
       if (act === 'toggle-lock') toggleFlag(P.LOCK_ENABLED, !(S.state && S.state.lockEnabled));
       else if (act === 'toggle-keep') toggleFlag(P.KEEP_ORIENT_LOCK, !(S.state && S.state.keepOrientLock));
       else if (act === 'toggle-debug') toggleFlag(P.DEBUG_FLAG, !(S.state && S.state.debug));
-      else if (act === 'toggle-force-fps') {
-        var on = !(S.state && S.state.forceFps > 0);
-        var fps = on ? (((S.state && S.state.supportedFps && S.state.supportedFps[0]) || 120)) : 0;
-        setForceFps(fps);
-      } else if (act === 'set-force-fps') {
-        setForceFps(parseInt(el.getAttribute('data-fps'), 10) || 0);
-      } else if (act === 'toggle-diehot') setFpsDiehot(!(S.state && S.state.fpsDiehot));
-      else if (act === 'toggle-cloud-guard') toggleCloudGuard(!(S.state && S.state.cloudGuard));
       else if (act === 'restart-lockd') doRestartLockd();
       else if (act === 'refresh-home') refreshState();
       else if (act === 'set-filter') {
@@ -2239,8 +2035,27 @@
       else if (act === 'check-new-version') {
         if (!versionCheckBusy) {
           versionCheckBusy = true;
-          showMessage('正在检测新版本…');
-          checkUpdate(true).then(function () { versionCheckBusy = false; }, function () { versionCheckBusy = false; });
+          versionUi.text = '正在检测新版本…';
+          showMessage(versionUi.text);
+          if (tab === 'settings') renderActive();
+          checkUpdate(true).then(function (res) {
+            versionCheckBusy = false;
+            if (res === 'latest') {
+              var ver = (S.moduleProps && S.moduleProps.version) || '';
+              versionUi.text = '已是最新版本' + (ver ? ' ' + ver : '');
+              showMessage(versionUi.text);
+            } else if (res === 'installed') {
+              versionUi.text = '更新已安装，按弹窗提示重启后生效';
+            } else {
+              versionUi.text = '发现新版本，正在强制更新…';
+            }
+            if (tab === 'settings') renderActive();
+          }, function (err) {
+            versionCheckBusy = false;
+            versionUi.text = '检测失败：' + ((err && err.message) ? err.message : '无法连接更新服务器');
+            showMessage(versionUi.text);
+            if (tab === 'settings') renderActive();
+          });
         }
       }
       else if (act === 'update-start') doUpdate();

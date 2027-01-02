@@ -1,13 +1,13 @@
 #!/system/bin/sh
-# Hyper Axn 游戏方向满帧锁定 安装脚本
+# Hyper Axn 游戏方向锁定 安装脚本
 MODPATH="${MODPATH:-${0%/*}}"
 export PATH="$PATH:/system/bin:/system/xbin"
 
 ui_print " "
 ui_print "=============================="
-ui_print "  Hyper Axn · 游戏方向满帧锁定"
+ui_print "  Hyper Axn · 游戏方向锁定"
 ui_print "=============================="
-ui_print "  四种方向 + 强锁帧率"
+ui_print "  四种方向 + 应用级方向锁定"
 ui_print "=============================="
 ui_print " "
 
@@ -22,6 +22,44 @@ if [ ! -f "$DATA_DIR/.lock_enabled" ]; then
 fi
 chmod 644 "$DATA_DIR/.lock_enabled" 2>/dev/null
 
+# ===== v1.11.0：移除锁帧功能，清理旧版锁帧改过的系统状态 =====
+# 退出 SurfaceFlinger 1035 backdoor，按旧备份还原刷新率设置，恢复被冻结的 Joyose。
+service call SurfaceFlinger 1035 i32 -1 >/dev/null 2>&1
+FPS_BACKUP="$DATA_DIR/fps_backup.conf"
+if [ -f "$FPS_BACKUP" ]; then
+    FPS_WRITTEN=$(sed -n 's/^written=//p' "$FPS_BACKUP" 2>/dev/null | head -1)
+    restore_fps_key() {
+        ns="$1"; key="$2"; bk="$3"
+        orig=$(sed -n "s/^$bk=//p" "$FPS_BACKUP" 2>/dev/null | head -1)
+        if [ "$bk" = "miui" ] && { [ -z "$orig" ] || [ "$orig" = "null" ]; }; then
+            return 0
+        fi
+        if [ -z "$FPS_WRITTEN" ] || [ "$FPS_WRITTEN" = "0" ]; then
+            return 0
+        fi
+        cur=$(settings get "$ns" "$key" 2>/dev/null | tr -d ' \r\n')
+        keep=0
+        if [ "$cur" = "$FPS_WRITTEN" ] || [ "$cur" = "${FPS_WRITTEN}.0" ] || [ -z "$cur" ] || [ "$cur" = "null" ]; then
+            keep=1
+        fi
+        [ "$keep" = "1" ] || return 0
+        if [ -z "$orig" ] || [ "$orig" = "null" ]; then
+            settings delete "$ns" "$key" >/dev/null 2>&1
+        else
+            settings put "$ns" "$key" "$orig" >/dev/null 2>&1
+        fi
+    }
+    restore_fps_key system peak_refresh_rate peak
+    restore_fps_key system min_refresh_rate min
+    restore_fps_key system user_refresh_rate user
+    restore_fps_key secure miui_refresh_rate miui
+fi
+if [ -f "$DATA_DIR/.joyose_disabled_by_axn" ]; then
+    pm enable --user 0 com.xiaomi.joyose >/dev/null 2>&1
+fi
+rm -f "$DATA_DIR/force_fps" "$DATA_DIR/fps_mode" "$DATA_DIR/default_fps" \
+    "$DATA_DIR/.cloud_guard_off" "$DATA_DIR/.joyose_disabled_by_axn" "$FPS_BACKUP" 2>/dev/null
+
 # ===== games.conf 默认为空 =====
 #
 # 不再预置任何游戏：早先塞 33 条进来，用户一款没勾也显示「已配置（33）」，
@@ -30,19 +68,18 @@ chmod 644 "$DATA_DIR/.lock_enabled" 2>/dev/null
 # 已有配置不覆盖（升级时保留用户自己的设置）。
 if [ ! -f "$DATA_DIR/games.conf" ]; then
     cat > "$DATA_DIR/games.conf" <<'CONF_EOF'
-# Hyper Axn - 游戏方向/帧率配置
+# Hyper Axn - 游戏方向配置
 #
 # 默认为空：请在管理界面的「应用」页勾选要锁定的游戏，
 # 或按下面的格式手动添加。
 #
-# 格式：包名 方向 档位 用户ID
+# 格式：包名 方向 用户ID
 #   方向：0=竖屏  1=横屏(90)  2=反向竖屏(180)  3=反向横屏(270)
-#   档位：120/144/165/185，超出设备支持会自动钳制到本机最高档；0=跟随全局
 #   用户ID：缺省 -1 = 所有用户（含应用分身）
 #
 # 示例（取消注释即生效）：
-# com.tencent.tmgp.sgame 3 0      # 王者荣耀，反向横屏
-# com.miHoYo.Yuanshen 1 120 -1    # 原神，横屏，120Hz
+# com.tencent.tmgp.sgame 3 -1     # 王者荣耀，反向横屏
+# com.miHoYo.Yuanshen 1 -1        # 原神，横屏
 CONF_EOF
     chmod 644 "$DATA_DIR/games.conf" 2>/dev/null
     ui_print "  游戏列表默认为空，请在管理界面内添加"
