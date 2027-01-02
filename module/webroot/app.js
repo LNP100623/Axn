@@ -16,6 +16,7 @@
   };
 
   var DEFAULT_UPDATE_URL = 'https://raw.githubusercontent.com/LNP100623/Axn/main/update.json';
+  var LATEST_RELEASE_API = 'https://api.github.com/repos/LNP100623/Axn/releases/latest';
   var UPDATE_URLS = [
     'https://raw.githubusercontent.com/LNP100623/Axn/main/update.json',
     'https://cdn.jsdelivr.net/gh/LNP100623/Axn@main/update.json',
@@ -1645,29 +1646,69 @@
     return exec(script);
   }
 
+  function updateCodeOf(j) {
+    if (!j) return -1;
+    var c = toIntOrNull(j.versionCode);
+    if (c === null || c <= 0) c = parseVersionCode(j.version);
+    return c === null ? -1 : c;
+  }
+
+  function normalizeUpdate(j) {
+    if (!j || typeof j !== 'object') throw new Error('bad update.json');
+    if (j.tag_name) {
+      var tag = String(j.tag_name);
+      var zip = '';
+      var assets = Array.isArray(j.assets) ? j.assets : [];
+      for (var i = 0; i < assets.length; i++) {
+        if (assets[i] && /\.zip$/i.test(String(assets[i].name || '')) && /^https:\/\//.test(String(assets[i].browser_download_url || ''))) {
+          zip = assets[i].browser_download_url;
+          break;
+        }
+      }
+      if (!zip) zip = 'https://github.com/LNP100623/Axn/releases/download/' + tag + '/HyperAxn_' + tag + '.zip';
+      return { version: tag, versionCode: parseVersionCode(tag), zipUrl: zip };
+    }
+    if (!j.versionCode && !j.version) throw new Error('bad update.json');
+    return j;
+  }
+
+  function pickHighestUpdate(list) {
+    var best = null;
+    var bestCode = -1;
+    for (var i = 0; i < list.length; i++) {
+      var j = list[i];
+      var code = updateCodeOf(j);
+      if (code > bestCode) { best = j; bestCode = code; }
+    }
+    return best;
+  }
+
   async function fetchUpdateJson(urls) {
     var tasks = urls.map(function (u) {
-      return fetchJsonTimeout(u, 5000).then(function (j) {
-        if (!j || (!j.versionCode && !j.version)) throw new Error('bad update.json');
-        return j;
-      });
+      return fetchJsonTimeout(u, 5000).then(normalizeUpdate);
     });
-    try {
-      return await Promise.any(tasks);
-    } catch (e) {}
+    tasks.push(fetchJsonTimeout(LATEST_RELEASE_API, 5000).then(normalizeUpdate));
+    var results = await Promise.allSettled(tasks);
+    var okList = [];
+    for (var i = 0; i < results.length; i++) {
+      if (results[i].status === 'fulfilled' && results[i].value) okList.push(results[i].value);
+    }
+    var best = pickHighestUpdate(okList);
+    if (best) return best;
     var fallbackUrls = urls.slice(0, 2);
-    for (var i = 0; i < fallbackUrls.length; i++) {
+    for (var k = 0; k < fallbackUrls.length; k++) {
       try {
-        var r = await shellFetchUpdate(fallbackUrls[i]);
+        var r = await shellFetchUpdate(fallbackUrls[k]);
         if (r.errno === 0) {
           var m = r.stdout.match(/\{[\s\S]*\}/);
           if (m) {
-            var j = JSON.parse(m[0]);
-            if (j && (j.versionCode || j.version)) return j;
+            var j = normalizeUpdate(JSON.parse(m[0]));
+            if (j && updateCodeOf(j) > updateCodeOf(best)) best = j;
           }
         }
       } catch (e2) {}
     }
+    if (best) return best;
     throw new Error('无法连接更新服务器，请检查网络');
   }
 
