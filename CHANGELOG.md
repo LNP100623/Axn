@@ -4,6 +4,16 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.11.3（2027-01-02）
+
+#### 下载提速 + 退出恢复更顺滑
+
+- 更新包下载改为并发抢跑：同时尝试 `gh-proxy.com`、`gh-proxy.org`、`ghproxy.net` 与 GitHub 直连，取最先下载完成且校验通过的镜像；单个慢连接不再拖住整个更新流程，291KB 更新包通常 1~2 秒完成。
+- 下载窗口提示增加「自动选择最快镜像」。
+- 退出游戏改为直接依据 `/proc` 优先级释放方向锁（连续两轮确认约 150ms），不再额外调用 `dumpsys activity activities`，减少退出延迟与掉帧。
+- 退出恢复优先使用原生 `cmd window` 下发 `fixed-to-user-rotation default` 与 `user-rotation lock 0`，不再为两条命令各启动一次 Java VM；设备不支持时自动回退 `wm`。
+- `module.prop` 版本升至 `v1.11.3`（versionCode 11103），`lockd` 版本串与 `update.json` 同步。
+
 ## v1.11.2（2027-01-02）
 
 #### 退出游戏回正提速，桌面无缝衔接

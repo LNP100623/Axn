@@ -96,11 +96,11 @@ const TASKS_IDLE_FALLBACK_MS: u64 = 15000;
 const TASKS_MIN_GAP_MS: u64 = 1000;
 /// oom_score_adj <= 100 视为前台/可见（TOP_APP=0，VISIBLE_APP=100）。
 const PROC_ADJ_TOP_MAX: i32 = 100;
-/// 检测到前台游戏进程优先级掉下去后，两次任务栈核对的最小间隔（毫秒）
-const LEAVE_PROBE_GAP_MS: u64 = 250;
+/// 检测到前台游戏进程优先级掉下去后，连续确认多久（毫秒）直接释放，不再等 dumpsys
+const LEAVE_CONFIRM_MS: u64 = 150;
 
 /// 二进制版本（写进启动日志，与 module.prop 对齐）
-const VERSION: &str = "v1.11.2";
+const VERSION: &str = "v1.11.3";
 /// worker 心跳文件：每 30 秒写一次，supervisor 用它判断 worker 是否卡死
 const BEAT: &str = "/data/adb/rotate_lock_right/.beat";
 const BEAT_EVERY_MS: u64 = 30000;
@@ -393,6 +393,8 @@ struct Daemon {
     rom: parse::RomFamily,
     /// 设备上 `set-ignore-orientation-request` 是否真的能改（启动时探测）
     ignore_ok: bool,
+    /// 是否可用原生 `cmd window` 代替 Java 版 `wm`（退出恢复更快、不卡转场动画）
+    cmd_window_ok: bool,
     /// 已下发的 compat 覆盖集合 (包名, 项名, 是否启用)
     compat_applied: std::collections::HashSet<(String, String, bool)>,
     /// 当前锁定写入的 rotation 值（1 或 3），供每轮核验
@@ -466,6 +468,7 @@ impl Daemon {
             fg_game_uid: None,
             rom: parse::RomFamily::Aosp,
             ignore_ok: false,
+            cmd_window_ok: false,
             compat_applied: std::collections::HashSet::new(),
             applied_rot: 0,
             rot_miss_rounds: 0,
@@ -1475,8 +1478,9 @@ impl Daemon {
     }
 
     /// 并发执行一组短命令，等待全部结束；用于退游戏时同时下发多条恢复指令。
-    fn run_parallel(&mut self, cmds: &[(&str, &[&str])]) {
+    fn run_parallel(&mut self, cmds: &[(&str, &[&str])]) -> Vec<i32> {
         let mut children = Vec::new();
+        let mut rcs = Vec::new();
         for (prog, args) in cmds {
             let full = format!("{} {}", prog, args.join(" "));
             match Command::new(prog)
@@ -1486,13 +1490,17 @@ impl Daemon {
                 .spawn()
             {
                 Ok(ch) => children.push((full, ch)),
-                Err(e) => self.cmd.log.write(&format!("cmd[spawn-err] {} => {}", full, e)),
+                Err(e) => {
+                    self.cmd.log.write(&format!("cmd[spawn-err] {} => {}", full, e));
+                    rcs.push(-1);
+                }
             }
         }
         for (full, ch) in children {
             match ch.wait_with_output() {
                 Ok(o) => {
                     let rc = o.status.code().unwrap_or(-1);
+                    rcs.push(rc);
                     if rc != 0 {
                         self.cmd.log.write(&format!("cmd[rc={}] {}", rc, full));
                         let err = String::from_utf8_lossy(&o.stderr);
@@ -1502,9 +1510,13 @@ impl Daemon {
                         }
                     }
                 }
-                Err(e) => self.cmd.log.write(&format!("cmd[wait-err] {} => {}", full, e)),
+                Err(e) => {
+                    self.cmd.log.write(&format!("cmd[wait-err] {} => {}", full, e));
+                    rcs.push(-1);
+                }
             }
         }
+        rcs
     }
 
     fn apply_unlock(&mut self) {
@@ -1518,11 +1530,21 @@ impl Daemon {
         } else {
             self.orig_acc.clone().unwrap_or_else(|| "1".to_string())
         };
-        // 第一步：并发退掉 fixed + 画面回竖屏，尽快让桌面无缝接上
-        self.run_parallel(&[
-            ("/system/bin/wm", &["fixed-to-user-rotation", "default"]),
-            ("/system/bin/wm", &["user-rotation", "lock", "0"]),
-        ]);
+        // 第一步：并发退掉 fixed + 画面回竖屏，优先用原生 cmd window（不启动 Java VM）
+        let mut wm_rcs = Vec::new();
+        if self.cmd_window_ok {
+            wm_rcs = self.run_parallel(&[
+                ("/system/bin/cmd", &["window", "fixed-to-user-rotation", "default"]),
+                ("/system/bin/cmd", &["window", "user-rotation", "lock", "0"]),
+            ]);
+        }
+        if !self.cmd_window_ok || wm_rcs.iter().any(|rc| *rc != 0) {
+            self.cmd_window_ok = false;
+            self.run_parallel(&[
+                ("/system/bin/wm", &["fixed-to-user-rotation", "default"]),
+                ("/system/bin/wm", &["user-rotation", "lock", "0"]),
+            ]);
+        }
         // 固定锁已退出，把残留标记一并消掉
         let _ = fs::remove_file(LOCK_STALE);
         // 第二步：并发恢复系统设置（user_rotation=0 与用户原本的自动旋转开关）
@@ -1635,20 +1657,38 @@ impl Daemon {
                 let still_top = min_adj.map(|v| v <= PROC_ADJ_TOP_MAX).unwrap_or(false);
                 if still_top {
                     self.leave_suspect_since = None;
-                } else if self.leave_suspect_since.is_none() {
-                    self.leave_suspect_since = Some(Instant::now());
+                } else {
+                    if self.leave_suspect_since.is_none() {
+                        self.leave_suspect_since = Some(Instant::now());
+                    }
+                    let confirmed = self
+                        .leave_suspect_since
+                        .map(|t| t.elapsed() >= Duration::from_millis(LEAVE_CONFIRM_MS))
+                        .unwrap_or(false);
+                    if confirmed {
+                        // 游戏进程已连续掉出前台优先级：直接释放方向锁，省掉一次 dumpsys 和等待
+                        let p = self.locked_pkg.clone();
+                        self.apply_unlock();
+                        self.locked = false;
+                        self.locked_pkg.clear();
+                        self.window_hold = false;
+                        self.fg_game_uid = None;
+                        self.leave_suspect_since = None;
+                        self.last_safety_tasks = None;
+                        self.last_idle_tasks = Some(Instant::now());
+                        self.pending_since = None;
+                        self.pending_rot = None;
+                        self.unknown_rounds = 0;
+                        self.unknown_since = None;
+                        self.cmd.log.say(&format!("unlocked:{} (游戏退到后台)", p));
+                        return;
+                    }
                 }
-                // 进程优先级一掉就立刻核对任务栈，不再等确认窗口
-                let probe_gap_ok = self
-                    .last_tasks_query
-                    .map(|t| t.elapsed() >= Duration::from_millis(LEAVE_PROBE_GAP_MS))
-                    .unwrap_or(true);
-                let suspect_due = self.leave_suspect_since.is_some() && probe_gap_ok;
                 let safety_due = self
                     .last_safety_tasks
                     .map(|t| t.elapsed() >= Duration::from_millis(TASKS_SAFETY_LOCKED_MS))
                     .unwrap_or(true);
-                need_tasks = suspect_due || safety_due;
+                need_tasks = safety_due;
             } else {
                 need_tasks = self
                     .last_tasks_query
@@ -1888,12 +1928,21 @@ impl Daemon {
         self.cmd
             .run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
 
+        // 探测原生 `cmd window` 是否可用（Android 11+ 一般都有）。
+        // 可用时退出恢复走 cmd，不再为每条 wm 命令启动一次 Java VM，转场不卡顿。
+        self.cmd_window_ok = self
+            .cmd
+            .capture("/system/bin/cmd", &["window", "get-ignore-orientation-request"])
+            .map(|s| s.contains("ignoreOrientationRequest"))
+            .unwrap_or(false);
+
         self.cmd.log.say(&format!(
-            "ROM={} ignore_orientation_usable={} before={:?} after={:?}",
+            "ROM={} ignore_orientation_usable={} before={:?} after={:?} cmd_window={}",
             self.rom.name(),
             self.ignore_ok,
             before,
-            after
+            after,
+            self.cmd_window_ok
         ));
     }
 

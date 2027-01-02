@@ -1572,7 +1572,7 @@
         '<button class="gate-btn" data-action="update-start">立即更新</button>';
     } else if (U.phase === 'downloading') {
       h = '<div class="gate-spinner"></div><div class="gate-title">正在下载更新包…</div>' +
-        '<div class="gate-text">' + esc(U.info && U.info.version ? U.info.version : '') + '</div>';
+        '<div class="gate-text">' + esc(U.info && U.info.version ? U.info.version : '') + ' · 自动选择最快镜像</div>';
     } else if (U.phase === 'installing') {
       h = '<div class="gate-spinner"></div><div class="gate-title">正在安装模块…</div>' +
         '<div class="gate-text">' + esc(U.info && U.info.version ? U.info.version : '') + '</div>';
@@ -1776,19 +1776,60 @@
     return 'latest';
   }
 
+  function downloadCandidates(url) {
+    var list = [];
+    if (/^https:\/\/github\.com\//.test(url)) {
+      var mirrors = ['https://gh-proxy.com/', 'https://gh-proxy.org/', 'https://ghproxy.net/'];
+      for (var i = 0; i < mirrors.length; i++) list.push(mirrors[i] + url);
+    }
+    list.push(url);
+    return list;
+  }
+
   function buildDownloadScript(url) {
-    var safe = String(url).replace(/'/g, "'\\''");
+    var urls = downloadCandidates(String(url)).map(function (u) {
+      return String(u).replace(/["\\]/g, '');
+    }).join(' ');
     return [
-      "URL='" + safe + "'",
+      'URLS="' + urls + '"',
       'TMP=/data/local/tmp/hyperaxn_update.zip',
+      'D=/data/local/tmp/axn_dl.$$',
+      'rm -rf "$D"; mkdir -p "$D" || { echo __DL_FAIL__; exit 11; };',
       'rm -f "$TMP"',
-      'DL=0',
-      'if command -v curl >/dev/null 2>&1; then curl -fL --retry 2 --connect-timeout 15 --max-time 300 -o "$TMP" "$URL" >/dev/null 2>&1 && DL=1; fi;',
-      'if [ "$DL" != 1 ] && command -v wget >/dev/null 2>&1; then wget -q -T 300 -O "$TMP" "$URL" >/dev/null 2>&1 && DL=1; fi;',
-      'if [ "$DL" != 1 ]; then for bb in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do [ -x "$bb" ] && "$bb" wget -q -T 300 -O "$TMP" "$URL" >/dev/null 2>&1 && DL=1 && break; done; fi;',
-      'if [ "$DL" != 1 ] || [ ! -s "$TMP" ]; then echo __DL_FAIL__; exit 11; fi;',
-      'if command -v unzip >/dev/null 2>&1; then if ! unzip -l "$TMP" 2>/dev/null | grep -q "module.prop"; then echo __BAD_ZIP__; exit 12; fi; fi;',
-      'echo __DL_OK__'
+      'KIND=""; BB=""',
+      'if command -v curl >/dev/null 2>&1; then KIND=curl;',
+      'elif command -v wget >/dev/null 2>&1; then KIND=wget;',
+      'elif [ -x /data/adb/ksu/bin/busybox ]; then KIND=busybox; BB=/data/adb/ksu/bin/busybox;',
+      'elif [ -x /data/adb/magisk/busybox ]; then KIND=busybox; BB=/data/adb/magisk/busybox; fi;',
+      '[ -n "$KIND" ] || { echo __DL_FAIL__; exit 11; }',
+      'fetch_one() {',
+      '  if [ "$KIND" = curl ]; then curl -fsSL -4 --http1.1 --connect-timeout 4 --max-time 28 -o "$2" "$1" >/dev/null 2>&1;',
+      '  elif [ "$KIND" = wget ]; then wget -q -T 15 -t 1 -O "$2" "$1" >/dev/null 2>&1;',
+      '  else "$BB" wget -q -T 15 -t 1 -O "$2" "$1" >/dev/null 2>&1; fi;',
+      '}',
+      'valid_one() {',
+      '  [ -s "$1" ] || return 1;',
+      '  if command -v unzip >/dev/null 2>&1; then unzip -l "$1" 2>/dev/null | grep -q "module.prop"; return $?; fi;',
+      '  [ "$(head -c 2 "$1" 2>/dev/null)" = "PK" ];',
+      '}',
+      'N=0; PIDS=""',
+      'for U in $URLS; do',
+      '  N=$((N+1))',
+      '  ( fetch_one "$U" "$D/$N.zip" || exit 1; valid_one "$D/$N.zip" || exit 1; if mkdir "$D/lock" 2>/dev/null; then mv -f "$D/$N.zip" "$TMP" && echo "$N" > "$D/winner"; fi ) &',
+      '  PIDS="$PIDS $!"',
+      'done',
+      'T=0',
+      'while [ ! -f "$D/winner" ] && [ $T -lt 280 ]; do sleep 0.1 2>/dev/null || sleep 1; T=$((T+1)); done',
+      'if [ -f "$D/winner" ] && valid_one "$TMP"; then',
+      '  for P in $PIDS; do kill "$P" 2>/dev/null; done',
+      '  rm -rf "$D"',
+      '  echo __DL_OK__',
+      '  exit 0',
+      'fi',
+      'for P in $PIDS; do kill "$P" 2>/dev/null; done',
+      'rm -rf "$D"',
+      'echo __DL_FAIL__',
+      'exit 11'
     ].join('\n');
   }
 
