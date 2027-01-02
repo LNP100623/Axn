@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -75,8 +75,8 @@ const LOCK_RETRY_ROUNDS: u32 = 4;
 /// 每秒 40+ 条重命令 —— 这就是 xaga 诊断里「打游戏卡、帧率不稳、卡电音」的真凶。
 /// 现在 600ms：进游戏上锁最多晚 0.6 秒，肉眼无感。
 const LOOP_MS: u64 = 600;
-/// 锁定后轮询间隔（原 80ms → 800ms，退出游戏回到桌面约 1 秒内解锁）
-const LOOP_LOCKED_MS: u64 = 800;
+/// 锁定后轮询间隔：只做极轻量的 /proc 优先级读取，120ms 一次保证退回桌面/切应用秒回正
+const LOOP_LOCKED_MS: u64 = 120;
 /// 亮度状态缓存时长：`dumpsys power` 同样不便宜。
 /// 6 秒 + 方向核验 2.5 秒一次 → 锁定时 `dumpsys power` 实际约 5 秒才跑一次；
 /// 灭屏后最多晚 6 秒切到慢速轮询，期间 enforce_rot 的 10 次连续异常阈值（≈25 秒）
@@ -96,11 +96,11 @@ const TASKS_IDLE_FALLBACK_MS: u64 = 15000;
 const TASKS_MIN_GAP_MS: u64 = 1000;
 /// oom_score_adj <= 100 视为前台/可见（TOP_APP=0，VISIBLE_APP=100）。
 const PROC_ADJ_TOP_MAX: i32 = 100;
-/// 前台游戏进程优先级掉下去后，连续确认多久再跑一次重核对（避免浮层闪一下误判）。
-const LEAVE_CONFIRM_MS: u64 = 900;
+/// 检测到前台游戏进程优先级掉下去后，两次任务栈核对的最小间隔（毫秒）
+const LEAVE_PROBE_GAP_MS: u64 = 250;
 
 /// 二进制版本（写进启动日志，与 module.prop 对齐）
-const VERSION: &str = "v1.11.1";
+const VERSION: &str = "v1.11.2";
 /// worker 心跳文件：每 30 秒写一次，supervisor 用它判断 worker 是否卡死
 const BEAT: &str = "/data/adb/rotate_lock_right/.beat";
 const BEAT_EVERY_MS: u64 = 30000;
@@ -1474,29 +1474,63 @@ impl Daemon {
         ));
     }
 
+    /// 并发执行一组短命令，等待全部结束；用于退游戏时同时下发多条恢复指令。
+    fn run_parallel(&mut self, cmds: &[(&str, &[&str])]) {
+        let mut children = Vec::new();
+        for (prog, args) in cmds {
+            let full = format!("{} {}", prog, args.join(" "));
+            match Command::new(prog)
+                .args(*args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(ch) => children.push((full, ch)),
+                Err(e) => self.cmd.log.write(&format!("cmd[spawn-err] {} => {}", full, e)),
+            }
+        }
+        for (full, ch) in children {
+            match ch.wait_with_output() {
+                Ok(o) => {
+                    let rc = o.status.code().unwrap_or(-1);
+                    if rc != 0 {
+                        self.cmd.log.write(&format!("cmd[rc={}] {}", rc, full));
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        let err = err.trim();
+                        if !err.is_empty() {
+                            self.cmd.log.write(&format!("cmd: {}", err));
+                        }
+                    }
+                }
+                Err(e) => self.cmd.log.write(&format!("cmd[wait-err] {} => {}", full, e)),
+            }
+        }
+    }
+
     fn apply_unlock(&mut self) {
         // 退出游戏后是否继续保持「方向锁定」（控制中心自动旋转开关 = 关）由开关决定：
         //   .keep_orient_lock 存在 -> accelerometer_rotation=0，屏幕锁竖屏不乱转
         //   不存在（默认）        -> 还原用户原本的设置（v1.0.3 的做法）
         let keep = std::path::Path::new(KEEP_LOCK_AFTER_EXIT).exists();
-        self.cmd.run("/system/bin/wm", &["user-rotation", "lock", "0"]);
-        self.cmd.run("/system/bin/settings", &["put", "system", "user_rotation", "0"]);
-        // 先退 fixed-to-user-rotation 再改 acc，否则会被压回 0
-        self.cmd.run("/system/bin/wm", &["fixed-to-user-rotation", "default"]);
-        // 与 cleanup_stale_lock 同理：Android 13 不认 reset（rc=255 不生效），发 false
-        self.cmd.run("/system/bin/wm", &["set-ignore-orientation-request", "false"]);
-        // 固定锁已退出，把残留标记一并消掉
-        let _ = fs::remove_file(LOCK_STALE);
         // 优先还原用户原本的自动旋转设置，没有记录才按 keep 开关决定
         let acc = if keep {
             "0".to_string()
         } else {
             self.orig_acc.clone().unwrap_or_else(|| "1".to_string())
         };
-        self.cmd
-            .run("/system/bin/settings", &["put", "system", "accelerometer_rotation", &acc]);
-        // 清掉 compat 方向覆盖，避免残留影响其它应用
-        self.clear_compat();
+        // 第一步：并发退掉 fixed + 画面回竖屏，尽快让桌面无缝接上
+        self.run_parallel(&[
+            ("/system/bin/wm", &["fixed-to-user-rotation", "default"]),
+            ("/system/bin/wm", &["user-rotation", "lock", "0"]),
+        ]);
+        // 固定锁已退出，把残留标记一并消掉
+        let _ = fs::remove_file(LOCK_STALE);
+        // 第二步：并发恢复系统设置（user_rotation=0 与用户原本的自动旋转开关）
+        // 不再在退出时清 compat：compat 是按包生效的预置，清它会额外拉起多轮 am 进程拖慢回正
+        self.run_parallel(&[
+            ("/system/bin/settings", &["put", "system", "user_rotation", "0"]),
+            ("/system/bin/settings", &["put", "system", "accelerometer_rotation", &acc]),
+        ]);
         self.applied_rot = 0;
         self.rot_miss_rounds = 0;
         self.last_rot_check = None;
@@ -1604,15 +1638,17 @@ impl Daemon {
                 } else if self.leave_suspect_since.is_none() {
                     self.leave_suspect_since = Some(Instant::now());
                 }
-                let suspect_long = self
-                    .leave_suspect_since
-                    .map(|t| t.elapsed() >= Duration::from_millis(LEAVE_CONFIRM_MS))
-                    .unwrap_or(false);
+                // 进程优先级一掉就立刻核对任务栈，不再等确认窗口
+                let probe_gap_ok = self
+                    .last_tasks_query
+                    .map(|t| t.elapsed() >= Duration::from_millis(LEAVE_PROBE_GAP_MS))
+                    .unwrap_or(true);
+                let suspect_due = self.leave_suspect_since.is_some() && probe_gap_ok;
                 let safety_due = self
                     .last_safety_tasks
                     .map(|t| t.elapsed() >= Duration::from_millis(TASKS_SAFETY_LOCKED_MS))
                     .unwrap_or(true);
-                need_tasks = suspect_long || safety_due;
+                need_tasks = suspect_due || safety_due;
             } else {
                 need_tasks = self
                     .last_tasks_query
@@ -2019,6 +2055,8 @@ impl Daemon {
                     }
                 } else {
                     self.pending_since = None;
+                    // 任务栈确认游戏仍在前台，本次 /proc 掉优先级只是瞬时抖动
+                    self.leave_suspect_since = None;
                 }
                 // 只在**真正锁定后**才动 acc。
                 //
@@ -2282,6 +2320,7 @@ fn run_worker() {
                 d.apply_unlock();
                 d.locked = false;
             }
+            d.clear_compat();
             return;
         }
         let beat_due = d

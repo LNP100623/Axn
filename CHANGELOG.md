@@ -4,6 +4,16 @@
 
 - 仅支持 HyperOS（小米 / Redmi），其他系统暂未适配
 
+## v1.11.2（2027-01-02）
+
+#### 退出游戏回正提速，桌面无缝衔接
+
+- 锁定期间轮询间隔 800ms → 120ms，只做极轻量的 `/proc` 优先级读取；检测到游戏进程退到后台后立即核对任务栈，去掉 900ms 确认等待。
+- 退出恢复改为并发执行：同时下发 `wm fixed-to-user-rotation default` 与 `wm user-rotation lock 0`，随后并发写回 `user_rotation=0` 和原自动旋转设置，不再按顺序拉起 5 个 Java 命令。
+- 退出时不再逐条 `am compat disable` 清理预置（该操作按包生效、不影响其它应用；多款竖屏应用配置时会被拖慢数秒），改在模块禁用/卸载时统一清理。
+- 保留 `set-ignore-orientation-request=false` 的既有状态，退出路径省去一条冗余 `wm` 命令。
+- `module.prop` 版本升至 `v1.11.2`（versionCode 11102），`lockd` 版本串与 `update.json` 同步。
+
 ## v1.11.1（2027-01-02）
 
 #### 修复 CDN 缓存旧版本导致打开不提示更新
